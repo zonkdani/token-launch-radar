@@ -146,3 +146,9 @@ tbody tr[data-selected="true"] { background: rgba(62, 207, 142, 0.08); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; }
 }
+
+/* Risk grade badge in the board's Risk column. */
+.risk { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+.risk-low { background: #123f2a; color: #7ee2a8; }
+.risk-medium { background: #4a3605; color: #f5c542; }
+.risk-high { background: #4a0f0f; color: #ff8a80; }

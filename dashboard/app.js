@@ -35,6 +35,11 @@
     if (n === null || n === undefined || !isFinite(n)) return 'n/a';
     return Math.round(n * 100) + '%';
   }
+  function riskRank(level) {
+    if (level === 'high') return 0;
+    if (level === 'medium') return 1;
+    return 2;
+  }
   // The model in one function: the page recomputes a row from the snapshot figures and checks the
   // number board.json carries, so the page's code and the board's data are visibly the same arithmetic.
   // radar-2: implied = TVL x R(category median mcap/TVL) x G(bounded momentum) x A(age) x C(chains).
@@ -178,6 +183,7 @@
       else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
       else if (key === 'prob') { av = a.launch_probability; bv = b.launch_probability; }
       else if (key === 'mult') { av = a.implied_value_usd / a.tvl_usd; bv = b.implied_value_usd / b.tvl_usd; }
+      else if (key === 'risk') { av = riskRank(a.risk_level); bv = riskRank(b.risk_level); }
       else { av = a.implied_value_usd; bv = b.implied_value_usd; }
       if (av < bv) return -state.dir;
       if (av > bv) return state.dir;
@@ -215,7 +221,8 @@
         el('div', { class: 'fact' }, el('span', { text: 'Total implied value' }), el('b', { text: fmtUsd(totalImplied()) })),
         el('div', { class: 'fact' }, el('span', { text: 'Pre-token rows scored' }), el('b', { text: String(DATA.board_size) })),
         el('div', { class: 'fact' }, el('span', { text: 'Median launch probability' }), el('b', { text: fmtProb(medianProb()) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Global mcap / TVL' }), el('b', { text: fmtMult(DATA.global_ratio) }))
+        el('div', { class: 'fact' }, el('span', { text: 'Global mcap / TVL' }), el('b', { text: fmtMult(DATA.global_ratio) })),
+        el('div', { class: 'fact' }, el('span', { text: 'High-risk rows' }), el('b', { text: String(DATA.risk_counts ? DATA.risk_counts.high : 0) }))
       )
     );
   }
@@ -281,6 +288,7 @@
         el('td', { class: 'num', text: fmtAge(r.age_days) }),
         el('td', { class: 'num', text: fmtProb(r.launch_probability), title: 'Share of protocols in this age bucket that already have a token' }),
         el('td', { class: 'num', text: fmtMult(mult), title: 'Implied value per dollar of TVL' }),
+        el('td', null, el('span', { class: 'risk risk-' + (r.risk_level || 'low'), text: (r.risk_level || 'low') + ((r.risk_flags && r.risk_flags.length) ? ' (' + r.risk_flags.length + ')' : ''), title: (r.risk_flags || []).join(', ') || 'No risk flags' })),
         el('td', null, el('div', { class: 'implied' },
           el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
           el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) })
@@ -301,6 +309,7 @@
             sortHeader('age', 'Age'),
             sortHeader('prob', 'Launch %'),
             sortHeader('mult', 'Implied / TVL'),
+            sortHeader('risk', 'Risk'),
             sortHeader('implied', 'Implied value'),
             el('th', { scope: 'col', text: 'Token' })
           )),
@@ -344,7 +353,8 @@
         'implied = round( tvl_usd x R(category) x (1 + ' + m.growth_weight + ' x tanh(change_7d / ' + m.growth_scale + ')) x (' + m.age_floor + ' + ' + m.age_range + ' x P(age) / P_max) x C(chains) )'
       ),
       el('p', { class: 'sub', text: 'R is the category multiple: the median market-cap-to-TVL of live-token protocols in the same category, shrunk toward the global median of ' + fmtMult(DATA.global_ratio) + ' (k = ' + m.shrinkage_k + ', categories with fewer than ' + m.min_category_n + ' comparables use the global median). G is bounded momentum, so a hot week cannot lift a value by more than 25%. A is the launch propensity of the protocol\'s age bucket, from the snapshot\'s own launch rates: ' + buckets + '. C rewards multi-chain reach, up to ' + fmtMult(m.total_cap) + ', with a small premium for Ethereum.' }),
-      el('p', { class: 'sub', text: 'The early radar is every rankable pre-token protocol below the watchlist floor, and the live-token protocols are set aside with their market caps shown. The model is calibrated on this snapshot alone; it is an estimate, not a price.' })
+      el('p', { class: 'sub', text: 'The early radar is every rankable pre-token protocol below the watchlist floor, and the live-token protocols are set aside with their market caps shown. The model is calibrated on this snapshot alone; it is an estimate, not a price.' }),
+      el('p', { class: 'sub', text: 'Each row also carries a risk grade: low means the figures behind its implied value are complete; medium means one or two are thin; high means three or more are thin, or the category multiple sits far from the market median. The grade never changes the ranking.' })
     );
   }
 
@@ -392,6 +402,12 @@
         el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
       ),
       el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + fmtUsd(impliedOf(row)) + (impliedOf(row) === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
+    ));
+    var flagItems = (row.risk_flags || []).map(function (f) { return el('li', { text: (DATA.risk_flag_text && DATA.risk_flag_text[f]) || f }); });
+    dialog.appendChild(el('section', { class: 'detail-section' },
+      el('h3', { text: 'Risk: ' + (row.risk_level || 'low') }),
+      el('p', { class: 'sub', text: 'How much to trust the implied value above. A high grade means the number rests on thin figures; a low grade means the figures behind it are complete.' }),
+      flagItems.length ? el('ul', { class: 'flags' }, flagItems) : el('p', { class: 'sub', text: 'No risk flags.' })
     ));
     if (comps.length > 0) {
       dialog.appendChild(el('section', { class: 'detail-section' },

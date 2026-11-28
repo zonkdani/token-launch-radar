@@ -32,6 +32,11 @@
 //
 // The launch probability P(age bucket) is also reported per row, so the reader sees the odds the model
 // is pricing in. The dashboard shows the full breakdown (TVL x R x G x A x C) for every protocol.
+//
+// Every row also carries a risk grade (low, medium, high) and the flags behind it: the ways its own
+// figures are thin (no momentum, no age, one chain, few comparables, a multiple far from the market,
+// a steep fall, an extreme week, a tiny TVL, a protocol under 30 days old). The grade never changes
+// the ranking; it tells the reader how much to trust the number beside it.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -101,6 +106,9 @@ export interface FarmStep {
   time: string;
 }
 
+/** How much the reader should trust one row's implied value: the model's own data-quality grade. */
+export type RiskLevel = 'low' | 'medium' | 'high';
+
 /** One row of board.json: the ranked board's row. */
 export interface BoardRow {
   rank: number;
@@ -116,6 +124,8 @@ export interface BoardRow {
   symbol: string | null;
   token_status: 'pre-token';
   age_days: number | null;
+  risk_level: RiskLevel;
+  risk_flags: string[];
   implied_value_usd: number;
   model: {
     base_ratio: number;
@@ -140,6 +150,8 @@ export interface RadarRow {
   mcap_usd: number | null;
   listed_at: string | null;
   age_days: number | null;
+  risk_level: RiskLevel;
+  risk_flags: string[];
   implied_value_usd: number;
   base_ratio: number;
   growth_multiplier: number;
@@ -176,6 +188,8 @@ export interface RadarData {
   watchlist_slugs: string[];
   rows: RadarRow[];
   live: LiveRow[];
+  risk_counts: { low: number; medium: number; high: number };
+  risk_flag_text: Record<string, string>;
 }
 
 /** Why the snapshot is not one this model can score. */
@@ -351,6 +365,61 @@ export interface BoardSummary {
   live_size: number;
 }
 
+/** What can mislead the reader about one row's implied value, and how much to trust it.
+ *
+ * The implied value is only as good as the snapshot figures behind it. A row earns a flag
+ * for each way its own figures are thin: no 7-day change, so the momentum multiplier is a
+ * guess; no listing date, so the launch probability is the middle bucket's; no chain at all,
+ * or a single chain, so the whole position sits on one network or none; a category with too
+ * few live comparables, so the multiple is the global fallback rather than the category's
+ * own; a multiple far from the global median, so the category is pricing unlike the market;
+ * a steep weekly fall, so the value is sliding; an extreme weekly move, so the bounded
+ * momentum term is doing all the work; a tiny TVL, so a small absolute error is a large
+ * relative one; or a protocol under 30 days old, so its TVL may be mercenary capital. Three
+ * or more flags, or a multiple far from the market, is high risk; one or two flags is
+ * medium; a row with no flag at all is low. The grade never changes the ranking: it only
+ * tells the reader how much to trust the number beside it.
+ */
+export function assessRisk(
+  p: SnapshotProtocol,
+  v: { ratio: number; age: number | null },
+  calibration: Calibration,
+  model: ModelConstants,
+): { level: RiskLevel; flags: string[] } {
+  const flags: string[] = [];
+  if (p.change_7d === null) flags.push('momentum-unknown');
+  if (v.age === null) flags.push('age-unknown');
+  if (p.chains.length === 0) flags.push('no-chain');
+  else if (p.chains.length === 1) flags.push('single-chain');
+  const entry = calibration.categoryRatio.get(p.category ?? 'Unknown');
+  if (entry === undefined || entry.n < model.min_category_n) flags.push('thin-comparables');
+  const global = calibration.globalRatio;
+  if (Number.isFinite(global) && global > 0 && (v.ratio > 2 * global || v.ratio < 0.5 * global)) {
+    flags.push('ratio-outlier');
+  }
+  if (p.change_7d !== null && p.change_7d < -20) flags.push('negative-momentum');
+  if (p.change_7d !== null && Math.abs(p.change_7d) > 100) flags.push('momentum-extreme');
+  if (p.tvl_usd < 1_000_000) flags.push('tiny-tvl');
+  if (v.age !== null && v.age < 30) flags.push('age-very-young');
+  const level: RiskLevel =
+    flags.length >= 3 || flags.includes('ratio-outlier') ? 'high' : flags.length > 0 ? 'medium' : 'low';
+  return { level, flags };
+}
+
+/** What each risk flag means, in the words the dashboard shows beside the grade. */
+export const RISK_FLAG_TEXT: Record<string, string> = {
+  'momentum-unknown': 'No 7-day change is recorded, so the momentum multiplier is a guess.',
+  'age-unknown': 'No listing date is recorded, so the launch probability comes from the middle bucket.',
+  'no-chain': 'No chain is recorded, so the distribution surface is unknown.',
+  'single-chain': 'The protocol runs on one chain, so the whole position sits on a single network.',
+  'thin-comparables': 'Fewer than three live-token comparables, so the multiple is the global fallback.',
+  'ratio-outlier': 'The category multiple sits far from the global median, so the category prices unlike the market.',
+  'negative-momentum': 'The 7-day change is below -20%, so the value is sliding.',
+  'momentum-extreme': 'The weekly move is over 100%, so the bounded momentum term is doing all the work.',
+  'tiny-tvl': 'TVL is under $1M, so a small absolute error is a large relative one.',
+  'age-very-young': 'The protocol is under 30 days old, so its TVL may be mercenary capital.',
+};
+
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
 export function buildBoard(
   snapshot: Snapshot,
@@ -375,7 +444,8 @@ export function buildBoard(
 
   const scored = [...chosen.values()].map((p) => {
     const v = impliedValue(p, snapshot.as_of, calibration, model);
-    return { p, ...v };
+    const risk = assessRisk(p, v, calibration, model);
+    return { p, ...v, risk };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => ({
@@ -392,6 +462,8 @@ export function buildBoard(
     symbol: s.p.symbol,
     token_status: 'pre-token',
     age_days: s.age,
+    risk_level: s.risk.level,
+    risk_flags: s.risk.flags,
     implied_value_usd: s.implied,
     model: {
       base_ratio: s.ratio,
@@ -594,6 +666,8 @@ export function radarRow(row: BoardRow): RadarRow {
     age_multiplier: row.model.age_multiplier,
     chain_multiplier: row.model.chain_multiplier,
     launch_probability: row.model.launch_probability,
+    risk_level: row.risk_level,
+    risk_flags: row.risk_flags,
   };
 }
 
@@ -606,6 +680,8 @@ export function buildRadar(
   const board = buildBoard(snapshot, calibration, model);
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
+  const riskCounts = { low: 0, medium: 0, high: 0 };
+  for (const r of board) riskCounts[r.risk_level] += 1;
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -621,6 +697,8 @@ export function buildRadar(
     watchlist_slugs: snapshot.watchlist,
     rows: board.map(radarRow),
     live,
+    risk_counts: riskCounts,
+    risk_flag_text: RISK_FLAG_TEXT,
   };
   return { board, radar, calibration };
 }
@@ -639,13 +717,20 @@ export function parseSnapshot(text: string): Snapshot {
   if (typeof o.source !== 'string') throw new SnapshotError('snapshot.json has no source');
   if (typeof o.floor_usd !== 'number' || !Number.isSafeInteger(o.floor_usd) || o.floor_usd <= 0) throw new SnapshotError('snapshot.json has no floor_usd');
   if (!Array.isArray(o.protocols)) throw new SnapshotError('snapshot.json has no protocols array');
+  if (o.protocols.length === 0) throw new SnapshotError('snapshot.json has no protocols');
   if (!Array.isArray(o.watchlist) || o.watchlist.some((s) => typeof s !== 'string')) throw new SnapshotError('snapshot.json has no watchlist of slugs');
+  if (o.watchlist.length === 0) throw new SnapshotError('snapshot.json has an empty watchlist');
+  const seenSlugs = new Set<string>();
   const protocols = o.protocols.map((v, i) => {
     if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new SnapshotError(`snapshot.json's protocol ${i} is not an object`);
     const p = v as Record<string, unknown>;
     if (typeof p.slug !== 'string' || typeof p.name !== 'string' || typeof p.tvl_usd !== 'number' || !Number.isFinite(p.tvl_usd)) {
       throw new SnapshotError(`snapshot.json's protocol ${i} lacks a slug, a name or a TVL`);
     }
+    if (p.slug.trim() === '' || p.name.trim() === '') throw new SnapshotError(`snapshot.json's protocol ${i} has an empty slug or name`);
+    if (p.tvl_usd < 0) throw new SnapshotError(`snapshot.json's protocol ${i} has a negative TVL`);
+    if (seenSlugs.has(p.slug)) throw new SnapshotError(`snapshot.json's protocol ${i} repeats the slug ${p.slug}`);
+    seenSlugs.add(p.slug);
     return {
       slug: p.slug,
       name: p.name,
@@ -681,6 +766,8 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
   }
   for (const r of board) {
     const steps = r.farm_steps;
+    if (r.risk_level !== 'low' && r.risk_level !== 'medium' && r.risk_level !== 'high') return `${r.slug} has risk level ${String(r.risk_level)}`;
+    if (!Array.isArray(r.risk_flags) || r.risk_flags.some((f) => typeof f !== 'string' || f === '')) return `${r.slug} has a bad risk flag list`;
     if (steps.length < 3 || steps.length > 12) return `${r.slug} has ${steps.length} farm steps`;
     for (const s of steps) if (s.length < 20 || s.length > 600) return `${r.slug} has a farm step of ${s.length} characters`;
     if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0) return `${r.slug} has implied value ${r.implied_value_usd}`;
