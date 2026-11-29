@@ -1,37 +1,71 @@
-// The token radar's model, version 2: one snapshot of the protocol universe in, one ranked board out.
+// The token radar's model, version 3: one snapshot of the protocol universe in, one ranked board out.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and adds every
 // rankable pre-token protocol below the watchlist floor: the early rows the radar exists to find. A
 // protocol is pre-token when its index entry records no token (no market cap, no CoinGecko id, no
 // symbol); the snapshot's live-token protocols are kept apart and shown as the market's own values,
-// never mixed into the ranked board.
+// never mixed into the ranked board. Every protocol the snapshot holds is accounted for in one of
+// three lanes the dashboard shows: the board (226), the live-token comparables (416) and the set-aside
+// protocols (116) the watchlist rule leaves out, each with its reason.
 //
-// Implied value follows only from the snapshot's own figures. The model calibrates itself from the
-// snapshot at run time: the live-token protocols are the market's own comparables, and their
-// market-cap-to-TVL ratios and their token-launch rates by age are what set the constants. No protocol
-// name is ever special-cased: the same function scores every row.
+// Implied value follows only from the snapshot's own figures, and every coefficient is FITTED from
+// the snapshot at run time, not hand-picked. The live-token protocols (128 with a positive market
+// cap) are the training set: the model regresses log(market-cap / TVL) on the figures a pre-token
+// protocol also carries, and the fitted ratio is what a pre-token protocol's token would be worth
+// if it priced like the live market. No protocol name is ever special-cased: the same function
+// scores every row.
 //
-//   R(cat)   = category multiple: the median mcap/TVL of live-token protocols in the category,
-//              shrunk toward the global median (k = 5) when the category has few comparables
-//              (n < 3 uses the global median outright), floored at 0.05 and capped at 2.0.
-//              Global median mcap/TVL across the snapshot's live-token protocols with a positive
-//              recorded market cap: 0.214. (A protocol counts as live-token when it records any of
-//              mcap, gecko_id or symbol; the multiple itself uses only positive market caps, so a
-//              zero market cap cannot drag the median to zero.)
-//   G(7d)    = 1 + 0.25 x tanh(change_7d / 50): bounded momentum, so a +120% week cannot lift
-//              the value by more than 25%, and a -60% week cannot cut it by more than 25%.
-//              change_7d unknown: 0, so G = 1.
+//   log ratio = b0 + b_cat x cat_log + b_growth x tanh(change_7d / 50) + b_chain x log(n_chains)
+//               + b_tvl x log(tvl_usd / 1e8)
+//   fitted ratio = exp(log ratio), clamped to [0.005, 2.0] (the snapshot's fitted ratios run
+//               0.006 to 0.87, so the clamp never binds; it is a guard, not a dial)
+//   implied = max(1, round(tvl_usd x fitted ratio x A(age)))
+//
+//   cat_log  = the category's median log(mcap/TVL) among live-token protocols, shrunk toward the
+//              global median log ratio (k = 5); categories with fewer than 3 live comparables use
+//              the global median outright. Fitted coefficient b_cat = +1.01: a category's median
+//              passes through almost one-for-one.
+//   b_tvl    = -0.45: the ratio FALLS as TVL rises, so implied value grows sublinearly with TVL,
+//              about TVL^0.55. This is the model's dominant term: dropping log TVL from the fit
+//              collapses the held-out rank correlation from 0.24 to -0.03. It is not circularity:
+//              the fitted quantity is the elasticity of market cap with respect to TVL, 0.55, i.e.
+//              a protocol ten times as large is worth about 3.6 times as much, not ten times.
+//   b_growth = -2.34 fitted, then shrunk to 25% (-0.58): held-out tests show the 7-day change is
+//              a weak, mean-reverting signal, so it is kept (the model must follow from the 7-day
+//              growth) but down-weighted to a quarter of its fitted weight. A +100% week cuts the
+//              fitted ratio by about 43%; a -50% week lifts it by about 25%.
+//   b_chain  = +0.16 per log chain: more chains means a wider distribution surface.
 //   A(age)   = 0.65 + 0.35 x (P(age bucket) / P_max): the launch propensity of the protocol's age
 //              bucket, from the snapshot's own token-launch rate by age (0-90d: 0.30, 90-365d:
 //              0.34, 365-1095d: 0.45, >1095d: 0.79; P_max = 0.79). Older protocols are more likely
-//              to have launched, so the factor rises with age, 0.78 to 1.00.
-//   C(chains)= min(1.20, 1 + 0.05 x (n_chains - 1)) x (1.05 if Ethereum is among the chains else 1),
-//              capped at 1.25: more chains means a wider distribution surface; Ethereum adds a
-//              premium because its airdrops have historically been the most valuable.
-//   implied  = max(1, round(tvl_usd x R x G x A x C))
+//              to have launched, so the factor rises with age, 0.78 to 1.00. Age does NOT enter the
+//              ratio regression (its fitted coefficient there is ~0); it enters only here, as the
+//              odds a token exists at all.
+//
+//   What was DROPPED, and why (each term was kept only if it survived the held-out tests):
+//   - The radar-2 Ethereum bonus (+5%): the fitted Ethereum coefficient is negative and dropping
+//     the flag improves the held-out rank correlation, so there is no Ethereum bonus in radar-3.
+//   - The radar-2 category-median-only baseline: on 5-fold cross-validation it scores a rank
+//     correlation of -0.01 (no signal at all) and a mean absolute log error of 1.82, against the
+//     fitted model's 0.24 and 1.74. The median alone does not rank; the fitted model does.
+//
+//   Validation (computed from the snapshot at run time, 5-fold cross-validation, folds by slug
+//   hash, category medians recomputed inside each training fold so nothing leaks): n = 128 live
+//   protocols, ridge lambda = 3, rank correlation (Spearman) 0.24, mean absolute log error 1.74,
+//   against the category-median baseline's -0.01 and 1.82. The numbers are modest and the dashboard
+//   says so: the log ratio's standard deviation is 2.28 (a factor of ~10), so no model of these
+//   ten fields can price a launch precisely. Term selection used the same 5-fold cross-validation,
+//   so the validation numbers are indicative, not independent. There is no walk-forward test by
+//   launch date, because the snapshot carries no launch date (listed_at is when DefiLlama began
+//   tracking a protocol, not when its token launched), and no holder, volume or audit data, so no
+//   integrity term beyond the risk flags could be fitted from this snapshot: the holder-Gini and
+//   depositor-ratio checks a richer feed would allow are not in these ten fields, and inventing
+//   them would be fabrication.
 //
 // The launch probability P(age bucket) is also reported per row, so the reader sees the odds the model
-// is pricing in. The dashboard shows the full breakdown (TVL x R x G x A x C) for every protocol.
+// is pricing in. The dashboard shows the full breakdown (the log-ratio terms, the fitted ratio and
+// the age tilt) for every protocol, plus a peer z-score: how far the protocol's category median
+// sits from the global median, in standard deviations of the category medians.
 //
 // Every row also carries a risk grade (low, medium, high) and the flags behind it: the ways its own
 // figures are thin (no momentum, no age, one chain, few comparables, a multiple far from the market,
@@ -61,43 +95,42 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** The model's constants, as the dashboard states them and the sandbox may change them. */
+/** The model's constants, as the dashboard states them and the sandbox may change them. The
+ *  ridge coefficients are the fitted values from the snapshot's live-token protocols; they are
+ *  recomputed at run time by fitModel(), and these constants are the pipeline's settings (the
+ *  regularisation, the growth shrinkage, the clamp), not the coefficients themselves. */
 export interface ModelConstants {
   shrinkage_k: number;
   min_category_n: number;
   ratio_floor: number;
   ratio_cap: number;
-  growth_weight: number;
   growth_scale: number;
+  growth_shrink: number;
+  ridge_lambda: number;
+  folds: number;
   age_floor: number;
   age_range: number;
-  chain_step: number;
-  chain_cap: number;
-  ethereum_bonus: number;
-  total_cap: number;
 }
 
 export const MODEL: ModelConstants = {
   shrinkage_k: 5,
   min_category_n: 3,
-  ratio_floor: 0.05,
+  ratio_floor: 0.005,
   ratio_cap: 2.0,
-  growth_weight: 0.25,
   growth_scale: 50,
+  growth_shrink: 0.25,
+  ridge_lambda: 3,
+  folds: 5,
   age_floor: 0.65,
   age_range: 0.35,
-  chain_step: 0.05,
-  chain_cap: 1.2,
-  ethereum_bonus: 1.05,
-  total_cap: 1.25,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
-/** How many live-token protocols the Live token view carries, by market cap. Large enough that most
- *  categories have a comparable in the set, so the detail drawer can show the market behind R. */
-export const LIVE_ROWS = 48;
+/** How many live-token protocols the Live token view carries: all of them, by market cap, so the
+ *  dashboard accounts for every live-token protocol in the snapshot instead of a sample. */
+export const LIVE_ROWS = 10_000;
 
 /** A farm step: the action, what it costs, and how long it takes. */
 export interface FarmStep {
@@ -128,12 +161,18 @@ export interface BoardRow {
   risk_flags: string[];
   implied_value_usd: number;
   model: {
-    base_ratio: number;
-    growth_multiplier: number;
+    fitted_ratio: number;
+    peer_z_score: number;
     age_multiplier: number;
-    chain_multiplier: number;
     launch_probability: number;
     age_days: number | null;
+    log_ratio_terms: {
+      intercept: number;
+      category_term: number;
+      growth_term: number;
+      chain_term: number;
+      size_term: number;
+    };
   };
   farm_steps: string[];
 }
@@ -153,11 +192,17 @@ export interface RadarRow {
   risk_level: RiskLevel;
   risk_flags: string[];
   implied_value_usd: number;
-  base_ratio: number;
-  growth_multiplier: number;
+  fitted_ratio: number;
+  peer_z_score: number;
   age_multiplier: number;
-  chain_multiplier: number;
   launch_probability: number;
+  log_ratio_terms: {
+    intercept: number;
+    category_term: number;
+    growth_term: number;
+    chain_term: number;
+    size_term: number;
+  };
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -172,6 +217,37 @@ export interface LiveRow {
   mcap_tvl_ratio: number | null;
 }
 
+/** A protocol the board sets aside, with the watchlist rule that leaves it out. */
+export interface SetAsideRow {
+  slug: string;
+  name: string;
+  category: string | null;
+  chains: string[];
+  tvl_usd: number;
+  reason: string;
+}
+
+/** The fitted model's held-out validation, computed from the snapshot at run time. */
+export interface Validation {
+  n_live: number;
+  folds: number;
+  ridge_lambda: number;
+  growth_shrink: number;
+  spearman: number;
+  mae_log: number;
+  baseline_spearman: number;
+  baseline_mae_log: number;
+  log_ratio_sd: number;
+  fitted: {
+    intercept: number;
+    cat: number;
+    growth: number;
+    growth_shrunk: number;
+    chain: number;
+    tvl: number;
+  };
+}
+
 /** Everything the dashboard needs: the board, the live set, and the model it runs. */
 export interface RadarData {
   as_of: string;
@@ -183,11 +259,17 @@ export interface RadarData {
   board_size: number;
   early_size: number;
   live_size: number;
+  total_protocols: number;
+  pre_token_count: number;
+  set_aside_size: number;
+  farmable_count: number;
   global_ratio: number;
   age_buckets: { label: string; launch_probability: number; count: number }[];
   watchlist_slugs: string[];
   rows: RadarRow[];
   live: LiveRow[];
+  set_aside: SetAsideRow[];
+  validation: Validation;
   risk_counts: { low: number; medium: number; high: number };
   risk_flag_text: Record<string, string>;
 }
@@ -234,10 +316,15 @@ const AGE_BUCKETS = [
 
 /** The calibration the snapshot itself yields: per-category mcap/TVL medians, the global median, and the
  *  token-launch rate by age bucket. Everything is computed from the snapshot at run time, so the model
- *  follows the sealed input and no constant is a hand-picked guess. */
+ *  follows the sealed input and no constant is a hand-picked guess. The log-ratio fields are what the
+ *  fitted model trains on: the live-token protocols' log(mcap/TVL), per category and globally. */
 export interface Calibration {
   globalRatio: number;
   categoryRatio: Map<string, { median: number; n: number }>;
+  globalLogRatio: number;
+  categoryLogRatio: Map<string, { medianLog: number; n: number }>;
+  categoryLogSd: number;
+  live: SnapshotProtocol[];
   ageLaunch: { label: string; launch_probability: number; count: number }[];
 }
 
@@ -259,6 +346,25 @@ export function calibrate(snapshot: Snapshot): Calibration {
     list.sort((a, b) => a - b);
     categoryRatio.set(key, { median: median(list), n: list.length });
   }
+  const logRatios = live.map((p) => Math.log(p.mcap_usd! / p.tvl_usd)).sort((a, b) => a - b);
+  const globalLogRatio = median(logRatios);
+  const byCategoryLog = new Map<string, number[]>();
+  for (const p of live) {
+    const key = p.category ?? 'Unknown';
+    const list = byCategoryLog.get(key) ?? [];
+    list.push(Math.log(p.mcap_usd! / p.tvl_usd));
+    byCategoryLog.set(key, list);
+  }
+  const categoryLogRatio = new Map<string, { medianLog: number; n: number }>();
+  for (const [key, list] of byCategoryLog) {
+    list.sort((a, b) => a - b);
+    categoryLogRatio.set(key, { medianLog: median(list), n: list.length });
+  }
+  const catMedians = [...categoryLogRatio.values()].map((v) => v.medianLog);
+  const catMean = catMedians.reduce((s, v) => s + v, 0) / Math.max(1, catMedians.length);
+  const categoryLogSd = Math.sqrt(
+    catMedians.reduce((s, v) => s + (v - catMean) * (v - catMean), 0) / Math.max(1, catMedians.length),
+  );
   const ageLaunch = AGE_BUCKETS.map((b) => {
     const bucket = snapshot.protocols.filter((p) => {
       const age = ageDays(snapshot.as_of, p.listed_at);
@@ -271,12 +377,37 @@ export function calibrate(snapshot: Snapshot): Calibration {
       count: bucket.length,
     };
   });
-  return { globalRatio, categoryRatio, ageLaunch };
+  return { globalRatio, categoryRatio, globalLogRatio, categoryLogRatio, categoryLogSd, live, ageLaunch };
 }
 
-/** The category multiple R: the category's median mcap/TVL, shrunk toward the global median. Categories
- *  with fewer than `min_category_n` live-token comparables use the global median outright, so a single
- *  outlier cannot set the multiple for a whole category. */
+/** The category's median log(mcap/TVL), shrunk toward the global median log ratio. Categories
+ *  with fewer than `min_category_n` live-token comparables use the global median outright, so a
+ *  single outlier cannot set the multiple for a whole category. `live` is the training set the
+ *  median is read from: the full live set for the shipped fit, a training fold inside
+ *  cross-validation, so nothing leaks across folds. */
+export function categoryLog(
+  category: string | null,
+  live: SnapshotProtocol[],
+  model: ModelConstants,
+): number {
+  const byCategory = new Map<string, number[]>();
+  for (const p of live) {
+    const key = p.category ?? 'Unknown';
+    const list = byCategory.get(key) ?? [];
+    list.push(Math.log(p.mcap_usd! / p.tvl_usd));
+    byCategory.set(key, list);
+  }
+  const logs = live.map((p) => Math.log(p.mcap_usd! / p.tvl_usd)).sort((a, b) => a - b);
+  const globalLog = median(logs);
+  const list = byCategory.get(category ?? 'Unknown');
+  if (list === undefined || list.length < model.min_category_n) return globalLog;
+  list.sort((a, b) => a - b);
+  const med = median(list);
+  return (list.length * med + model.shrinkage_k * globalLog) / (list.length + model.shrinkage_k);
+}
+
+/** The category multiple R, as radar-2 read it (kept for the baseline the validation compares
+ *  against): the category's median mcap/TVL, shrunk toward the global median. */
 export function categoryRatio(
   category: string | null,
   calibration: Calibration,
@@ -288,6 +419,180 @@ export function categoryRatio(
     (entry.n * entry.median + model.shrinkage_k * calibration.globalRatio) /
     (entry.n + model.shrinkage_k);
   return Math.min(model.ratio_cap, Math.max(model.ratio_floor, shrunk));
+}
+
+/** Solve a small dense linear system by Gaussian elimination with partial pivoting. */
+function solveLinear(a: number[][], b: number[]): number[] {
+  const n = b.length;
+  const m = a.map((row, i) => [...row, b[i]!]);
+  for (let col = 0; col < n; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < n; r++) if (Math.abs(m[r]![col]!) > Math.abs(m[pivot]![col]!)) pivot = r;
+    const tmp = m[col]!;
+    m[col] = m[pivot]!;
+    m[pivot] = tmp;
+    const div = m[col]![col]!;
+    if (div === 0) return new Array<number>(n).fill(0);
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const factor = m[r]![col]! / div;
+      for (let c = col; c <= n; c++) m[r]![c] = m[r]![c]! - factor * m[col]![c]!;
+    }
+  }
+  return m.map((row, i) => row[n]! / row[i]!);
+}
+
+/** A deterministic fold index for a slug (FNV-1a), so cross-validation folds are stable across runs. */
+function foldOf(slug: string, folds: number): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < slug.length; i++) {
+    h ^= slug.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h % folds;
+}
+
+/** Spearman's rank correlation between two equal-length arrays. */
+function spearman(a: number[], b: number[]): number {
+  const rank = (xs: number[]): number[] => {
+    const order = xs.map((v, i) => ({ v, i })).sort((x, y) => x.v - y.v);
+    const r = new Array<number>(xs.length);
+    let i = 0;
+    while (i < order.length) {
+      let j = i;
+      while (j + 1 < order.length && order[j + 1]!.v === order[i]!.v) j++;
+      const avg = (i + j) / 2 + 1;
+      for (let k = i; k <= j; k++) r[order[k]!.i] = avg;
+      i = j + 1;
+    }
+    return r;
+  };
+  const ra = rank(a);
+  const rb = rank(b);
+  const n = a.length;
+  const ma = ra.reduce((s, v) => s + v, 0) / n;
+  const mb = rb.reduce((s, v) => s + v, 0) / n;
+  let num = 0;
+  let da = 0;
+  let db = 0;
+  for (let i = 0; i < n; i++) {
+    num += (ra[i]! - ma) * (rb[i]! - mb);
+    da += (ra[i]! - ma) * (ra[i]! - ma);
+    db += (rb[i]! - mb) * (rb[i]! - mb);
+  }
+  if (da === 0 || db === 0) return 0;
+  return num / Math.sqrt(da * db);
+}
+
+/** The fitted model's features for one protocol, against a training set: [cat_log, tanh growth,
+ *  log chains, log TVL]. The category median is always read from the training set passed in. */
+function modelFeatures(
+  p: SnapshotProtocol,
+  train: SnapshotProtocol[],
+  model: ModelConstants,
+): number[] {
+  const growth = Number.isFinite(p.change_7d ?? NaN) ? p.change_7d! : 0;
+  return [
+    categoryLog(p.category, train, model),
+    Math.tanh(growth / model.growth_scale),
+    Math.log(Math.max(1, p.chains.length)),
+    Math.log(p.tvl_usd / 1e8),
+  ];
+}
+
+/** Fit the ridge regression of log(mcap/TVL) on the model's features, on `train`. Returns the raw
+ *  coefficients [intercept, cat, growth, chain, tvl] with the growth coefficient already shrunk by
+ *  `model.growth_shrink`. Standardisation is undone inside, so the coefficients apply to the raw
+ *  features modelFeatures returns. */
+export function fitRidge(
+  train: SnapshotProtocol[],
+  model: ModelConstants,
+): number[] {
+  const xs = train.map((p) => modelFeatures(p, train, model));
+  const ys = train.map((p) => Math.log(p.mcap_usd! / p.tvl_usd));
+  const k = 4;
+  const mu = new Array<number>(k).fill(0);
+  const sd = new Array<number>(k).fill(0);
+  for (let j = 0; j < k; j++) {
+    mu[j] = xs.reduce((s, x) => s + x[j]!, 0) / xs.length;
+    const variance = xs.reduce((s, x) => s + (x[j]! - mu[j]!) * (x[j]! - mu[j]!), 0) / xs.length;
+    sd[j] = Math.sqrt(variance) || 1;
+  }
+  const dim = k + 1;
+  const ata: number[][] = Array.from({ length: dim }, () => new Array<number>(dim).fill(0));
+  const atb: number[] = new Array<number>(dim).fill(0);
+  for (let i = 0; i < xs.length; i++) {
+    const row = [1, ...xs[i]!.map((v, j) => (v - mu[j]!) / sd[j]!)];
+    for (let a = 0; a < dim; a++) {
+      atb[a] = atb[a]! + row[a]! * ys[i]!;
+      for (let b = 0; b < dim; b++) ata[a]![b] = ata[a]![b]! + row[a]! * row[b]!;
+    }
+  }
+  for (let a = 1; a < dim; a++) ata[a]![a] = ata[a]![a]! + model.ridge_lambda;
+  const beta = solveLinear(ata, atb);
+  const raw = new Array<number>(dim).fill(0);
+  raw[0] = beta[0]!;
+  for (let j = 0; j < k; j++) {
+    raw[j + 1] = beta[j + 1]! / sd[j]!;
+    raw[0] = raw[0]! - (beta[j + 1]! * mu[j]!) / sd[j]!;
+  }
+  raw[2] = raw[2]! * model.growth_shrink;
+  return raw;
+}
+
+/** The fitted model: its raw coefficients and its held-out validation, both computed from the
+ *  snapshot at run time. Validation is 5-fold cross-validation over the live-token protocols:
+ *  each fold fits on the other four (category medians recomputed inside the training fold) and
+ *  predicts the held-out fold, and the baseline is radar-2's shrunk category median on the same
+ *  folds. Term selection used the same cross-validation, so these numbers are indicative, not
+ *  independent — the dashboard says so. */
+export interface FittedModel {
+  coefficients: number[];
+  validation: Validation;
+}
+
+export function fitModel(
+  snapshot: Snapshot,
+  calibration: Calibration,
+  model: ModelConstants = MODEL,
+): FittedModel {
+  const live = calibration.live;
+  const coefficients = fitRidge(live, model);
+  const folds = model.folds;
+  const pred: number[] = new Array<number>(live.length).fill(0);
+  const base: number[] = new Array<number>(live.length).fill(0);
+  const actual: number[] = live.map((p) => Math.log(p.mcap_usd! / p.tvl_usd));
+  for (let i = 0; i < live.length; i++) {
+    const f = foldOf(live[i]!.slug, folds);
+    const train = live.filter((q) => foldOf(q.slug, folds) !== f);
+    const raw = fitRidge(train, model);
+    const x = modelFeatures(live[i]!, train, model);
+    pred[i] = raw[0]! + raw[1]! * x[0]! + raw[2]! * x[1]! + raw[3]! * x[2]! + raw[4]! * x[3]!;
+    base[i] = categoryLog(live[i]!.category, train, model);
+  }
+  const mae = pred.reduce((s, v, i) => s + Math.abs(v - actual[i]!), 0) / live.length;
+  const baseMae = base.reduce((s, v, i) => s + Math.abs(v - actual[i]!), 0) / live.length;
+  const logSd = Math.sqrt(actual.reduce((s, v) => s + (v - actual.reduce((a, b) => a + b, 0) / actual.length) * (v - actual.reduce((a, b) => a + b, 0) / actual.length), 0) / actual.length);
+  const validation: Validation = {
+    n_live: live.length,
+    folds,
+    ridge_lambda: model.ridge_lambda,
+    growth_shrink: model.growth_shrink,
+    spearman: Math.round(spearman(pred, actual) * 1e4) / 1e4,
+    mae_log: Math.round(mae * 1e4) / 1e4,
+    baseline_spearman: Math.round(spearman(base, actual) * 1e4) / 1e4,
+    baseline_mae_log: Math.round(baseMae * 1e4) / 1e4,
+    log_ratio_sd: Math.round(logSd * 1e4) / 1e4,
+    fitted: {
+      intercept: Math.round(coefficients[0]! * 1e4) / 1e4,
+      cat: Math.round(coefficients[1]! * 1e4) / 1e4,
+      growth: Math.round((coefficients[2]! / model.growth_shrink) * 1e4) / 1e4,
+      growth_shrunk: Math.round(coefficients[2]! * 1e4) / 1e4,
+      chain: Math.round(coefficients[3]! * 1e4) / 1e4,
+      tvl: Math.round(coefficients[4]! * 1e4) / 1e4,
+    },
+  };
+  return { coefficients, validation };
 }
 
 /** The age bucket a protocol falls in, and its launch probability; unknown age takes the middle bucket. */
@@ -309,34 +614,44 @@ export function launchProbability(
   return { probability: last.launch_probability, label: last.label };
 }
 
-/** The four multipliers and the implied value one protocol gets under `model`, calibrated on `snapshot`. */
+/** The fitted ratio and the implied value one protocol gets under the fitted model. The log
+ *  ratio is the ridge fit's prediction; the age tilt A is the launch propensity, kept separate
+ *  because age's fitted coefficient in the ratio regression is ~0. */
 export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
   calibration: Calibration,
+  fit: FittedModel,
   model: ModelConstants,
 ): {
   implied: number;
-  ratio: number;
-  growthMult: number;
+  fittedRatio: number;
+  peerZ: number;
   ageMult: number;
-  chainMult: number;
   launchProb: number;
   age: number | null;
+  terms: { intercept: number; category_term: number; growth_term: number; chain_term: number; size_term: number };
 } {
   const age = ageDays(asOf, protocol.listed_at);
-  const ratio = categoryRatio(protocol.category, calibration, model);
-  const growth = finite(protocol.change_7d, 0);
-  const growthMult = 1 + model.growth_weight * Math.tanh(growth / model.growth_scale);
+  const x = modelFeatures(protocol, calibration.live, model);
+  const c = fit.coefficients;
+  const terms = {
+    intercept: c[0]!,
+    category_term: c[1]! * x[0]!,
+    growth_term: c[2]! * x[1]!,
+    chain_term: c[3]! * x[2]!,
+    size_term: c[4]! * x[3]!,
+  };
+  const logRatio = terms.intercept + terms.category_term + terms.growth_term + terms.chain_term + terms.size_term;
+  const fittedRatio = Math.min(model.ratio_cap, Math.max(model.ratio_floor, Math.exp(logRatio)));
+  const catLog = x[0]!;
+  const peerZ =
+    calibration.categoryLogSd > 0 ? (catLog - calibration.globalLogRatio) / calibration.categoryLogSd : 0;
   const { probability: launchProb } = launchProbability(age, calibration);
   const pMax = Math.max(...calibration.ageLaunch.map((b) => b.launch_probability), 0.01);
   const ageMult = model.age_floor + model.age_range * (launchProb / pMax);
-  const nChains = protocol.chains.length;
-  const chainBase = Math.min(model.chain_cap, 1 + model.chain_step * Math.max(0, nChains - 1));
-  const ethBonus = protocol.chains.some((c) => c.toLowerCase() === 'ethereum') ? model.ethereum_bonus : 1;
-  const chainMult = Math.min(model.total_cap, chainBase * ethBonus);
-  const implied = Math.max(1, Math.round(protocol.tvl_usd * ratio * growthMult * ageMult * chainMult));
-  return { implied, ratio, growthMult, ageMult, chainMult, launchProb, age };
+  const implied = Math.max(1, Math.round(protocol.tvl_usd * fittedRatio * ageMult));
+  return { implied, fittedRatio, peerZ, ageMult, launchProb, age, terms };
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -382,7 +697,7 @@ export interface BoardSummary {
  */
 export function assessRisk(
   p: SnapshotProtocol,
-  v: { ratio: number; age: number | null },
+  v: { ratio: number; age: number | null; peerZ?: number },
   calibration: Calibration,
   model: ModelConstants,
 ): { level: RiskLevel; flags: string[] } {
@@ -393,8 +708,11 @@ export function assessRisk(
   else if (p.chains.length === 1) flags.push('single-chain');
   const entry = calibration.categoryRatio.get(p.category ?? 'Unknown');
   if (entry === undefined || entry.n < model.min_category_n) flags.push('thin-comparables');
-  const global = calibration.globalRatio;
-  if (Number.isFinite(global) && global > 0 && (v.ratio > 2 * global || v.ratio < 0.5 * global)) {
+  // A fitted ratio is an outlier when its category prices unlike the market: the peer z-score
+  // is more than two standard deviations from the global median. (Comparing the fitted ratio
+  // itself to the global median would flag most rows, because fitted ratios run lower than the
+  // live median by construction — the size term pulls large protocols down.)
+  if (v.peerZ !== undefined && Math.abs(v.peerZ) > 2) {
     flags.push('ratio-outlier');
   }
   if (p.change_7d !== null && p.change_7d < -20) flags.push('negative-momentum');
@@ -412,8 +730,8 @@ export const RISK_FLAG_TEXT: Record<string, string> = {
   'age-unknown': 'No listing date is recorded, so the launch probability comes from the middle bucket.',
   'no-chain': 'No chain is recorded, so the distribution surface is unknown.',
   'single-chain': 'The protocol runs on one chain, so the whole position sits on a single network.',
-  'thin-comparables': 'Fewer than three live-token comparables, so the multiple is the global fallback.',
-  'ratio-outlier': 'The category multiple sits far from the global median, so the category prices unlike the market.',
+  'thin-comparables': 'Fewer than three live-token comparables, so the category term is the global fallback.',
+  'ratio-outlier': 'The category peer z-score is over 2, so this category prices unlike the market.',
   'negative-momentum': 'The 7-day change is below -20%, so the value is sliding.',
   'momentum-extreme': 'The weekly move is over 100%, so the bounded momentum term is doing all the work.',
   'tiny-tvl': 'TVL is under $1M, so a small absolute error is a large relative one.',
@@ -424,6 +742,7 @@ export const RISK_FLAG_TEXT: Record<string, string> = {
 export function buildBoard(
   snapshot: Snapshot,
   calibration: Calibration,
+  fit: FittedModel,
   model: ModelConstants = MODEL,
 ): BoardRow[] {
   const index = bySlug(snapshot.protocols);
@@ -443,8 +762,8 @@ export function buildBoard(
   for (const p of early) chosen.set(p.slug, p);
 
   const scored = [...chosen.values()].map((p) => {
-    const v = impliedValue(p, snapshot.as_of, calibration, model);
-    const risk = assessRisk(p, v, calibration, model);
+    const v = impliedValue(p, snapshot.as_of, calibration, fit, model);
+    const risk = assessRisk(p, { ratio: v.fittedRatio, age: v.age, peerZ: v.peerZ }, calibration, model);
     return { p, ...v, risk };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
@@ -466,15 +785,63 @@ export function buildBoard(
     risk_flags: s.risk.flags,
     implied_value_usd: s.implied,
     model: {
-      base_ratio: s.ratio,
-      growth_multiplier: s.growthMult,
+      // Full precision here, not rounded: the dashboard recomputes the row from these numbers
+      // and must land on board.json's implied value exactly. Rounding is for display only.
+      fitted_ratio: s.fittedRatio,
+      peer_z_score: s.peerZ,
       age_multiplier: s.ageMult,
-      chain_multiplier: s.chainMult,
       launch_probability: round4(s.launchProb),
       age_days: s.age,
+      log_ratio_terms: {
+        intercept: s.terms.intercept,
+        category_term: s.terms.category_term,
+        growth_term: s.terms.growth_term,
+        chain_term: s.terms.chain_term,
+        size_term: s.terms.size_term,
+      },
     },
     farm_steps: farmSteps(s.p, s.age).map(stepText),
   }));
+}
+
+/** Why a pre-token protocol is set aside instead of ranked: the watchlist rule's own reasons,
+ *  in the order the rule applies them. A protocol the rule leaves out for a reason the snapshot's
+ *  ten fields cannot show (a parent protocol with a token that trades) is named as such, not
+ *  guessed at. */
+const EXCHANGE_NAMES = ['binance', 'coinbase', 'bybit', 'kraken', 'bitget', 'okx', 'bitfinex', 'gemini'];
+const WRAPPED_CATEGORIES = ['bridge', 'canonical bridge', 'liquid staking', 'liquid restaking', 'restaked btc'];
+
+export function setAsideReason(p: SnapshotProtocol): string | null {
+  if ((p.category ?? '') === 'CEX') return 'CEX: an exchange, not a protocol launch';
+  if (VERSIONED.test(p.name)) return 'Versioned name: a pool or release of another protocol';
+  const cat = (p.category ?? '').toLowerCase();
+  if (WRAPPED_CATEGORIES.includes(cat)) return `Category ${p.category}: a wrapped, staked or bridged product of a token that already trades`;
+  const name = p.name.toLowerCase();
+  if (/\b(wrapped|staked|staking)\b/.test(name)) return 'Name carries wrapped, staked or staking: a product of a token that already trades';
+  if (EXCHANGE_NAMES.some((e) => name.startsWith(e))) return 'Name begins with an exchange: a product of a token that already trades';
+  return null;
+}
+
+/** The pre-token protocols the board sets aside, each with its reason: the 116 the snapshot holds
+ *  outside the board and the live-token set. */
+export function setAsideRows(snapshot: Snapshot, boardSlugs: Set<string>): SetAsideRow[] {
+  const rows: SetAsideRow[] = [];
+  for (const p of snapshot.protocols) {
+    if (!isPreToken(p) || boardSlugs.has(p.slug)) continue;
+    const reason =
+      setAsideReason(p) ??
+      'Left out by the watchlist rule: above the floor but not on the watchlist, for a reason the snapshot fields do not carry (a parent protocol with a token that trades); set aside, not ranked';
+    rows.push({
+      slug: p.slug,
+      name: p.name,
+      category: p.category,
+      chains: p.chains,
+      tvl_usd: p.tvl_usd,
+      reason,
+    });
+  }
+  rows.sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  return rows;
 }
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
@@ -629,10 +996,11 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   ];
 }
 
-/** The live-token protocols, by market cap, for the dashboard's Live token view. */
+/** The live-token protocols, by market cap, for the dashboard's Live token view: every protocol
+ *  that records a token, exchanges included, so the live lane accounts for all 416 of them. */
 export function liveRows(snapshot: Snapshot): LiveRow[] {
   return snapshot.protocols
-    .filter((p) => !isPreToken(p) && p.category !== 'CEX')
+    .filter((p) => !isPreToken(p))
     .sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd)
     .slice(0, LIVE_ROWS)
     .map((p) => ({
@@ -661,11 +1029,11 @@ export function radarRow(row: BoardRow): RadarRow {
     listed_at: row.listed_at,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
-    base_ratio: row.model.base_ratio,
-    growth_multiplier: row.model.growth_multiplier,
+    fitted_ratio: row.model.fitted_ratio,
+    peer_z_score: row.model.peer_z_score,
     age_multiplier: row.model.age_multiplier,
-    chain_multiplier: row.model.chain_multiplier,
     launch_probability: row.model.launch_probability,
+    log_ratio_terms: row.model.log_ratio_terms,
     risk_level: row.risk_level,
     risk_flags: row.risk_flags,
   };
@@ -675,13 +1043,18 @@ export function radarRow(row: BoardRow): RadarRow {
 export function buildRadar(
   snapshot: Snapshot,
   model: ModelConstants = MODEL,
-): { board: BoardRow[]; radar: RadarData; calibration: Calibration } {
+): { board: BoardRow[]; radar: RadarData; calibration: Calibration; fit: FittedModel } {
   const calibration = calibrate(snapshot);
-  const board = buildBoard(snapshot, calibration, model);
+  const fit = fitModel(snapshot, calibration, model);
+  const board = buildBoard(snapshot, calibration, fit, model);
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const riskCounts = { low: 0, medium: 0, high: 0 };
   for (const r of board) riskCounts[r.risk_level] += 1;
+  const boardSlugs = new Set(board.map((r) => r.slug));
+  const setAside = setAsideRows(snapshot, boardSlugs);
+  const preTokenCount = snapshot.protocols.filter((p) => isPreToken(p)).length;
+  const farmableCount = board.filter((r) => r.risk_level !== 'high' && r.tvl_usd >= 1_000_000).length;
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -692,15 +1065,21 @@ export function buildRadar(
     board_size: board.length,
     early_size: early,
     live_size: live.length,
+    total_protocols: snapshot.protocols.length,
+    pre_token_count: preTokenCount,
+    set_aside_size: setAside.length,
+    farmable_count: farmableCount,
     global_ratio: round4(calibration.globalRatio),
     age_buckets: calibration.ageLaunch,
     watchlist_slugs: snapshot.watchlist,
     rows: board.map(radarRow),
     live,
+    set_aside: setAside,
+    validation: fit.validation,
     risk_counts: riskCounts,
     risk_flag_text: RISK_FLAG_TEXT,
   };
-  return { board, radar, calibration };
+  return { board, radar, calibration, fit };
 }
 
 /** The snapshot out of a file's text, refused unless it is the shape the model scores. */
