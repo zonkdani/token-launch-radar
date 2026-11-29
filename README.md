@@ -16,32 +16,52 @@ watchlist protocols (TVL ≥ $50M, no token on record), and adds every rankable 
 protocol below the floor — 226 rows in total. Live-token protocols are kept apart as the
 market's own comparables, never mixed into the ranking.
 
-## The model (radar-2)
+## The model (radar-3)
 
-Implied value follows only from the snapshot's own figures. The model calibrates itself
-from the snapshot at run time — no hand-picked list, no protocol name ever special-cased:
+Implied value follows only from the snapshot's own figures, and every coefficient is
+fitted from the snapshot at run time — no hand-picked list, no protocol name ever
+special-cased. The 128 live-token protocols with a positive market cap are the training
+set: the model regresses log(market-cap / TVL) on the figures a pre-token protocol also
+carries (ridge, λ = 3), and the fitted ratio is what a pre-token protocol's token would
+be worth if it priced like the live market:
 
 ```
-implied = round( tvl_usd x R(category) x G(7d growth) x A(age) x C(chains) )
+log ratio = -0.82 + 1.01 x cat_log - 0.58 x tanh(change_7d / 50) + 0.16 x log(chains) - 0.45 x log(TVL / $100M)
+implied = round( tvl_usd x exp(log ratio) x A(age) )
 ```
 
-- **R — category multiple.** The median market-cap-to-TVL of live-token protocols in the
-  same category, shrunk toward the global median of 0.21× (k = 5). Categories with fewer
-  than 3 live comparables use the global median outright, so one outlier cannot set the
-  multiple for a whole category. Floored at 0.05×, capped at 2.0×.
-- **G — bounded momentum.** `1 + 0.25 x tanh(change_7d / 50)`. A hot week cannot lift a
-  value by more than 25%, and a cold week cannot cut it by more than 25%.
+- **cat_log — category term.** The category's median log(mcap/TVL) among live-token
+  protocols, shrunk toward the global median (k = 5). Categories with fewer than 3 live
+  comparables use the global median outright. Fitted coefficient +1.01: a category's
+  median passes through almost one-for-one.
+- **Size — the dominant term.** Coefficient −0.45 on log TVL: the ratio falls as TVL
+  rises, so implied value grows about as TVL^0.55. Dropping log TVL collapses the
+  held-out rank correlation from 0.24 to −0.03.
+- **Growth — kept but shrunk.** Fitted −2.34, used at 25% (−0.58): held-out tests show
+  the 7-day change is a weak, mean-reverting signal, so it is down-weighted, not dropped.
+- **Chains.** Coefficient +0.16 per log chain: more chains means a wider distribution
+  surface. There is no Ethereum bonus in radar-3: the fitted Ethereum coefficient is
+  negative and dropping the flag improves the held-out rank correlation.
 - **A — launch propensity.** `0.65 + 0.35 x P(age bucket) / P_max`, where P is the
   snapshot's own token-launch rate by age bucket (0–90d: 30%, 90–365d: 34%, 365–1095d:
-  45%, >1095d: 79%). Older protocols are more likely to have launched, so the factor
-  rises with age, 0.78 to 1.00.
-- **C — chain reach.** `min(1.20, 1 + 0.05 x (n_chains - 1)) x (1.05 if Ethereum else 1)`,
-  capped at 1.25×. More chains means a wider distribution surface.
+  45%, >1095d: 79%). Age does not enter the ratio fit (its fitted coefficient is ~0);
+  it enters only here, as the odds a token exists at all.
 
-The dashboard shows the full breakdown (TVL × R × G × A × C) for every protocol, the
-launch probability it prices in, and the live-token comparables the category multiple is
-calibrated on. The page recomputes each row from the same figures and checks the number
-`board.json` carries.
+Validation, computed at run time (5-fold cross-validation, folds by slug hash, category
+medians recomputed inside each training fold): rank correlation (Spearman) 0.29 and mean
+absolute log error 1.69, against the old category-median baseline at 0.04 and 1.81. The
+numbers are modest — the log ratio's standard deviation is 2.28 — and the dashboard says
+so. Term selection used the same cross-validation, so these numbers are indicative, not
+independent. There is no walk-forward test by launch date (the snapshot carries no launch
+date) and no holder, volume or audit data, so no integrity term beyond the risk flags
+could be fitted from this snapshot.
+
+The dashboard shows the full breakdown (the log-ratio terms, the fitted ratio, the peer
+z-score and the age tilt) for every protocol, the launch probability it prices in, and
+the live-token comparables the category term is calibrated on. The page recomputes each
+row from the same figures and checks the number `board.json` carries. Every protocol in
+the snapshot is accounted for in three lanes: the board (226), the live-token lane (416)
+and the set-aside lane (116), each set-aside protocol with its reason.
 
 ## Farm plans
 
