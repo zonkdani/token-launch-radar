@@ -147,6 +147,31 @@ tbody tr[data-selected="true"] { background: rgba(62, 207, 142, 0.08); }
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; }
 }
 
+/* B1 attribution bars (detail drawer) and B3 comparator bars: a signed bar per term.
+   Green pushes the log ratio up, red pulls it down; the track is the same hairline as the
+   board's implied-value bar, so the two read as one visual language. */
+.attr { display: grid; gap: var(--step-2); }
+.attr-row { display: grid; grid-template-columns: 120px 1fr 64px; align-items: center; gap: var(--step-3); }
+.attr-label { color: var(--muted); font-size: 13px; }
+.attr-track { height: 8px; border-radius: 4px; background: var(--border); overflow: hidden; }
+.attr-track i { display: block; height: 100%; }
+.attr-pos { background: var(--accent); }
+.attr-neg { background: var(--negative); }
+.attr-value { text-align: right; }
+
+/* B2 honesty scoreboard: the scatter sits beside its caption on wide screens. */
+.scatter { display: flex; flex-wrap: wrap; gap: var(--step-4); align-items: start; }
+.scatter p { max-width: 52ch; }
+
+/* B3 comparator: two paired bars per figure, green for the first protocol, red for the second. */
+.cmp-head { display: flex; align-items: start; justify-content: space-between; gap: var(--step-4); }
+.cmp-row { display: grid; grid-template-columns: 140px 1fr; align-items: center; gap: var(--step-3); padding: var(--step-1) 0; }
+.cmp-label { color: var(--muted); font-size: 13px; }
+.cmp-bars { display: grid; gap: var(--step-1); }
+.cmp-bar { display: flex; align-items: center; gap: var(--step-2); }
+.cmp-bar i { display: block; height: 8px; border-radius: 4px; min-width: 2px; }
+.cmp-check { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+
 /* Risk grade badge in the board's Risk column. */
 .risk { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
 .risk-low { background: #123f2a; color: #7ee2a8; }

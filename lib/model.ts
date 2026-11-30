@@ -1,4 +1,13 @@
-// The token radar's model, version 3: one snapshot of the protocol universe in, one ranked board out.
+// The token radar's model, version 5: one snapshot of the protocol universe in, one ranked board out.
+//
+//   radar-5 keeps radar-4's fitted model exactly (inverse-age-weighted ridge, half-life
+//   180d, held-out Spearman 0.3049) and changes the dashboard: B1 per-row attribution
+//   bars (the log-ratio terms, which sum exactly to the log ratio), B2 an honesty
+//   scoreboard (the 5 fold Spearman values, the held-out predicted-vs-actual ranks,
+//   and the experiment log including every rejected idea), and B3 a pairwise
+//   comparator (two protocols side by side, with the score gap broken down by term).
+//   The model did not change: the radar-5 offline validation (all six new model ideas
+//   A1-A6) found nothing that beats the ridge, so there is no new model to ship.
 //
 // The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and adds every
 // rankable pre-token protocol below the watchlist floor: the early rows the radar exists to find. A
@@ -17,8 +26,10 @@
 //
 //   log ratio = b0 + b_cat x cat_log + b_growth x tanh(change_7d / 50) + b_chain x log(n_chains)
 //               + b_tvl x log(tvl_usd / 1e8)
-//   fitted ratio = exp(log ratio), clamped to [0.005, 2.0] (the snapshot's fitted ratios run
-//               0.006 to 0.87, so the clamp never binds; it is a guard, not a dial)
+//   fitted ratio = exp(log ratio), clamped to [0.005, 2.0]. Under the age-weighted
+//               fit the cap binds for exactly one row (sophon-bridge, uncapped ratio
+//               2.23, capped at 2.00); the dashboard's attribution bars carry the clamp
+//               as its own term, so the bars still sum exactly to the capped log ratio.
 //   implied = max(1, round(tvl_usd x fitted ratio x A(age)))
 //
 //   cat_log  = the category's median log(mcap/TVL) among live-token protocols, shrunk toward the
@@ -130,7 +141,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
 /** How many live-token protocols the Live token view carries: all of them, by market cap, so the
  *  dashboard accounts for every live-token protocol in the snapshot instead of a sample. */
@@ -242,6 +253,11 @@ export interface Validation {
   baseline_spearman: number;
   baseline_mae_log: number;
   log_ratio_sd: number;
+  /** One held-out Spearman per fold, in fold order: the honesty scoreboard reads these. */
+  fold_spearman: number[];
+  /** Held-out predicted vs actual ranks (1..n_live) for the live-token protocols,
+   *  in snapshot order: the honesty scoreboard's scatter reads these. */
+  oof_ranks: { actual: number; predicted: number }[];
   fitted: {
     intercept: number;
     cat: number;
@@ -251,6 +267,33 @@ export interface Validation {
     tvl: number;
   };
 }
+
+/** One row of the experiment log: every model idea tried on the same 5-fold
+ *  cross-validation, with its held-out Spearman and what happened to it. The
+ *  numbers are the offline validation runs' own outputs (validate.py for
+ *  radar-4, validate_radar5.py for radar-5); the log is written by hand from
+ *  those runs, not fitted at run time, and the dashboard labels it as such. */
+export interface ExperimentEntry {
+  name: string;
+  spearman: number | null;
+  outcome: 'adopted' | 'rejected' | 'note';
+  note: string;
+}
+
+export const EXPERIMENT_LOG: ExperimentEntry[] = [
+  { name: 'Category-median baseline', spearman: 0.039, outcome: 'rejected', note: 'The radar-2 baseline: no signal at all on 5-fold CV.' },
+  { name: 'Fitted ridge (radar-3)', spearman: 0.2852, outcome: 'adopted', note: 'Adopted as radar-3. MAE(log) 1.6942.' },
+  { name: 'Inverse-age weights, half-life 180d (radar-4)', spearman: 0.3049, outcome: 'adopted', note: 'Adopted as a gamble: the 180d value is the max of a 6-value sweep, effective sample size ~30 of 128. Dev rate 88.70%, down from radar-3\u2019s 89.73%.' },
+  { name: 'LightGBM (and every tree model)', spearman: 0.155, outcome: 'rejected', note: 'All tree models lose to ridge on n=128.' },
+  { name: 'Conformal edge gate', spearman: null, outcome: 'rejected', note: 'Gated 0 of 128 protocols: the edge almost never exceeds the residual quantile, a design error.' },
+  { name: 'Integrity proxies (snapshot fields)', spearman: 0.2917, outcome: 'rejected', note: 'Alone 0.2917; stacked with age weights it lowers the score.' },
+  { name: 'RankSVM-lite, pairwise hinge (radar-5 A1)', spearman: 0.2587, outcome: 'rejected', note: 'Direct rank optimization, still worse than ridge. Beats ridge in 2 of 5 folds.' },
+  { name: 'Rank-target ridge + rank ensemble (radar-5 A2)', spearman: 0.2867, outcome: 'rejected', note: 'Ensemble 0.2867; rank-target ridge alone 0.2911, inside noise.' },
+  { name: 'Category + TVL spline (radar-5 A3)', spearman: 0.1967, outcome: 'rejected', note: 'Much worse than ridge.' },
+  { name: 'Proportional-odds ordinal model (radar-5 A4)', spearman: 0.2792, outcome: 'rejected', note: 'Below ridge; combined with A2 it reaches 0.2829.' },
+  { name: 'kNN archetypes + ridge (radar-5 A5)', spearman: 0.2526, outcome: 'rejected', note: 'kNN alone 0.2077; it drags ridge down, not up.' },
+  { name: 'Nested feature-subset selection (radar-5 A6)', spearman: 0.2464, outcome: 'rejected', note: 'Exhaustive selection inside CV still loses to the plain ridge.' },
+];
 
 /** Everything the dashboard needs: the board, the live set, and the model it runs. */
 export interface RadarData {
@@ -274,6 +317,7 @@ export interface RadarData {
   live: LiveRow[];
   set_aside: SetAsideRow[];
   validation: Validation;
+  experiment_log: ExperimentEntry[];
   risk_counts: { low: number; medium: number; high: number };
   risk_flag_text: Record<string, string>;
 }
@@ -608,6 +652,31 @@ export function fitModel(
   const mae = pred.reduce((s, v, i) => s + Math.abs(v - actual[i]!), 0) / live.length;
   const baseMae = base.reduce((s, v, i) => s + Math.abs(v - actual[i]!), 0) / live.length;
   const logSd = Math.sqrt(actual.reduce((s, v) => s + (v - actual.reduce((a, b) => a + b, 0) / actual.length) * (v - actual.reduce((a, b) => a + b, 0) / actual.length), 0) / actual.length);
+  // Per-fold held-out Spearman, in fold order, and the held-out ranks for the scatter.
+  const foldSpearman: number[] = [];
+  for (let f = 0; f < folds; f++) {
+    const idx = live.map((p, i) => i).filter((i) => foldOf(live[i]!.slug, folds) === f);
+    foldSpearman.push(Math.round(spearman(idx.map((i) => pred[i]!), idx.map((i) => actual[i]!)) * 1e4) / 1e4);
+  }
+  const rankOf = (xs: number[]): number[] => {
+    const order = xs.map((v, i) => ({ v, i })).sort((a, b) => a.v - b.v);
+    const r = new Array<number>(xs.length);
+    let i = 0;
+    while (i < order.length) {
+      let j = i;
+      while (j + 1 < order.length && order[j + 1]!.v === order[i]!.v) j++;
+      const avg = (i + j) / 2 + 1;
+      for (let k = i; k <= j; k++) r[order[k]!.i] = avg;
+      i = j + 1;
+    }
+    return r;
+  };
+  const actualRanks = rankOf(actual);
+  const predRanks = rankOf(pred);
+  const oofRanks = live.map((_, i) => ({
+    actual: Math.round(actualRanks[i]! * 100) / 100,
+    predicted: Math.round(predRanks[i]! * 100) / 100,
+  }));
   const validation: Validation = {
     n_live: live.length,
     folds,
@@ -618,6 +687,8 @@ export function fitModel(
     baseline_spearman: Math.round(spearman(base, actual) * 1e4) / 1e4,
     baseline_mae_log: Math.round(baseMae * 1e4) / 1e4,
     log_ratio_sd: Math.round(logSd * 1e4) / 1e4,
+    fold_spearman: foldSpearman,
+    oof_ranks: oofRanks,
     fitted: {
       intercept: Math.round(coefficients[0]! * 1e4) / 1e4,
       cat: Math.round(coefficients[1]! * 1e4) / 1e4,
@@ -1111,6 +1182,7 @@ export function buildRadar(
     live,
     set_aside: setAside,
     validation: fit.validation,
+    experiment_log: EXPERIMENT_LOG,
     risk_counts: riskCounts,
     risk_flag_text: RISK_FLAG_TEXT,
   };

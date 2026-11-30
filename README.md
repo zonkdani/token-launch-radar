@@ -16,7 +16,16 @@ watchlist protocols (TVL ≥ $50M, no token on record), and adds every rankable 
 protocol below the floor — 226 rows in total. Live-token protocols are kept apart as the
 market's own comparables, never mixed into the ranking.
 
-## The model (radar-4)
+## The model (radar-5: radar-4's model, new dashboard)
+
+Radar-5 keeps radar-4's fitted model exactly — same coefficients, same half-life —
+and changes the dashboard: per-row attribution bars (the log-ratio terms, which sum
+exactly to the log ratio), an honesty scoreboard (the 5 fold Spearman values, the
+held-out rank scatter, and the experiment log including every rejected idea), and a
+pairwise comparator (two protocols side by side, with the score gap broken down by
+term). Six new model ideas (RankSVM, rank ensemble, category spline, proportional
+odds, kNN archetypes, subset selection) were all validated offline on the same 5-fold
+CV and all failed to beat the ridge, so there is no new model to ship.
 
 Implied value follows only from the snapshot's own figures, and every coefficient is
 fitted from the snapshot at run time — no hand-picked list, no protocol name ever
@@ -72,7 +81,10 @@ z-score and the age tilt) for every protocol, the launch probability it prices i
 the live-token comparables the category term is calibrated on. The page recomputes each
 row from the same figures and checks the number `board.json` carries. Every protocol in
 the snapshot is accounted for in three lanes: the board (226), the live-token lane (416)
-and the set-aside lane (116), each set-aside protocol with its reason.
+and the set-aside lane (116), each set-aside protocol with its reason. The honesty
+scoreboard adds the fold-by-fold validation and the full experiment log, so the reader
+sees the failures (LightGBM 0.155, RankSVM 0.259, spline 0.197, kNN 0.253) next to the
+wins instead of a single headline number.
 
 ## Farm plans
 

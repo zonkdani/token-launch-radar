@@ -1,4 +1,6 @@
-// Token Launch Radar, model radar-4 (Node 22, standard library only).
+// Token Launch Radar, model radar-5 (Node 22, standard library only). radar-5 keeps
+// radar-4's fitted model and adds the B1 attribution bars, the B2 honesty scoreboard
+// and the B3 pairwise comparator to the dashboard (see lib/model.ts).
 //
 // The program reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), scores every
 // pre-token protocol with the model in lib/model.ts, writes the ranked board to /output/board.json, and
