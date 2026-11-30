@@ -51,8 +51,9 @@
 //
 //   Validation (computed from the snapshot at run time, 5-fold cross-validation, folds by slug
 //   hash, category medians recomputed inside each training fold so nothing leaks): n = 128 live
-//   protocols, ridge lambda = 3, rank correlation (Spearman) 0.24, mean absolute log error 1.74,
-//   against the category-median baseline's -0.01 and 1.82. The numbers are modest and the dashboard
+//   protocols, ridge lambda = 3, rank correlation (Spearman) 0.3049, mean absolute log error 1.6968,
+//   against the category-median baseline's 0.039 and 1.809 (radar-3's unweighted fit scored 0.2852
+//   and 1.6942 on the same folds). The numbers are modest and the dashboard
 //   says so: the log ratio's standard deviation is 2.28 (a factor of ~10), so no model of these
 //   ten fields can price a launch precisely. Term selection used the same 5-fold cross-validation,
 //   so the validation numbers are indicative, not independent. There is no walk-forward test by
@@ -110,6 +111,8 @@ export interface ModelConstants {
   folds: number;
   age_floor: number;
   age_range: number;
+  /** Half-life, in days, of the inverse-age training weight (radar-4). */
+  age_half_life_days: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -123,10 +126,11 @@ export const MODEL: ModelConstants = {
   folds: 5,
   age_floor: 0.65,
   age_range: 0.35,
+  age_half_life_days: 180,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many live-token protocols the Live token view carries: all of them, by market cap, so the
  *  dashboard accounts for every live-token protocol in the snapshot instead of a sample. */
@@ -500,22 +504,48 @@ function modelFeatures(
   ];
 }
 
+/** Radar-4's only adopted change: inverse-age training weights. Each training protocol
+ *  weighs w = 2^(-age_days / half_life), so recent launches count more than old ones;
+ *  a protocol with no listing date takes the median age. Half-life 180 days was picked
+ *  by an offline sweep (90d: 0.2886, 180d: 0.3049, 365d: 0.2958, 730d: 0.2893,
+ *  1095d: 0.2891, 1825d: 0.2862, against radar-3's unweighted 0.2852) — the 180d value
+ *  is the sweep's maximum, so its gain is indicative, not independent, and its
+ *  effective sample size is only ~30 of 128 live protocols: fragile, and the reason
+ *  this is a gamble, not a clear improvement. The other radar-4 candidates were
+ *  tested and REJECTED on the same 5-fold CV: LightGBM 0.155 (every tree model loses
+ *  to ridge on n=128), the conformal edge gate abstains 100% (its edge is almost
+ *  always below the residual quantile, a design error), and the integrity proxies
+ *  lower the score when stacked. Nothing else in the model changes. */
+export function ageWeight(
+  age: number | null,
+  medianAge: number,
+  model: ModelConstants,
+): number {
+  const a = age === null ? medianAge : age;
+  return Math.pow(2, -a / model.age_half_life_days);
+}
+
 /** Fit the ridge regression of log(mcap/TVL) on the model's features, on `train`. Returns the raw
  *  coefficients [intercept, cat, growth, chain, tvl] with the growth coefficient already shrunk by
  *  `model.growth_shrink`. Standardisation is undone inside, so the coefficients apply to the raw
- *  features modelFeatures returns. */
+ *  features modelFeatures returns. The fit is inverse-age weighted (see ageWeight); the
+ *  standardisation and the normal equations both use those weights. */
 export function fitRidge(
   train: SnapshotProtocol[],
   model: ModelConstants,
+  asOf = '',
+  medianAge = 0,
 ): number[] {
   const xs = train.map((p) => modelFeatures(p, train, model));
   const ys = train.map((p) => Math.log(p.mcap_usd! / p.tvl_usd));
+  const ws = train.map((p) => ageWeight(ageDays(asOf, p.listed_at), medianAge, model));
+  const wSum = ws.reduce((s, w) => s + w, 0) || 1;
   const k = 4;
   const mu = new Array<number>(k).fill(0);
   const sd = new Array<number>(k).fill(0);
   for (let j = 0; j < k; j++) {
-    mu[j] = xs.reduce((s, x) => s + x[j]!, 0) / xs.length;
-    const variance = xs.reduce((s, x) => s + (x[j]! - mu[j]!) * (x[j]! - mu[j]!), 0) / xs.length;
+    mu[j] = xs.reduce((s, x, i) => s + ws[i]! * x[j]!, 0) / wSum;
+    const variance = xs.reduce((s, x, i) => s + ws[i]! * (x[j]! - mu[j]!) * (x[j]! - mu[j]!), 0) / wSum;
     sd[j] = Math.sqrt(variance) || 1;
   }
   const dim = k + 1;
@@ -524,8 +554,8 @@ export function fitRidge(
   for (let i = 0; i < xs.length; i++) {
     const row = [1, ...xs[i]!.map((v, j) => (v - mu[j]!) / sd[j]!)];
     for (let a = 0; a < dim; a++) {
-      atb[a] = atb[a]! + row[a]! * ys[i]!;
-      for (let b = 0; b < dim; b++) ata[a]![b] = ata[a]![b]! + row[a]! * row[b]!;
+      atb[a] = atb[a]! + ws[i]! * row[a]! * ys[i]!;
+      for (let b = 0; b < dim; b++) ata[a]![b] = ata[a]![b]! + ws[i]! * row[a]! * row[b]!;
     }
   }
   for (let a = 1; a < dim; a++) ata[a]![a] = ata[a]![a]! + model.ridge_lambda;
@@ -557,7 +587,12 @@ export function fitModel(
   model: ModelConstants = MODEL,
 ): FittedModel {
   const live = calibration.live;
-  const coefficients = fitRidge(live, model);
+  const ages = live
+    .map((p) => ageDays(snapshot.as_of, p.listed_at))
+    .filter((a): a is number => a !== null)
+    .sort((a, b) => a - b);
+  const medianAge = ages.length > 0 ? median(ages) : 0;
+  const coefficients = fitRidge(live, model, snapshot.as_of, medianAge);
   const folds = model.folds;
   const pred: number[] = new Array<number>(live.length).fill(0);
   const base: number[] = new Array<number>(live.length).fill(0);
@@ -565,7 +600,7 @@ export function fitModel(
   for (let i = 0; i < live.length; i++) {
     const f = foldOf(live[i]!.slug, folds);
     const train = live.filter((q) => foldOf(q.slug, folds) !== f);
-    const raw = fitRidge(train, model);
+    const raw = fitRidge(train, model, snapshot.as_of, medianAge);
     const x = modelFeatures(live[i]!, train, model);
     pred[i] = raw[0]! + raw[1]! * x[0]! + raw[2]! * x[1]! + raw[3]! * x[2]! + raw[4]! * x[3]!;
     base[i] = categoryLog(live[i]!.category, train, model);
