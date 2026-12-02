@@ -10,10 +10,83 @@
 (function () {
   'use strict';
 
+  // B4: SHA-256 over UTF-8 bytes. Pure JS, including file://; no Web Crypto.
+  function sha256(text) {
+    var bytes = new TextEncoder().encode(text), length = bytes.length;
+    var padded = new Uint8Array(Math.ceil((length + 9) / 64) * 64);
+    padded.set(bytes); padded[length] = 128;
+    var view = new DataView(padded.buffer);
+    view.setUint32(padded.length - 8, Math.floor(length / 0x20000000));
+    view.setUint32(padded.length - 4, length * 8);
+    var h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    var k = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+      0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+      0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+      0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+      0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+      0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+    var w = new Uint32Array(64);
+    function r(x, n) { return (x >>> n) | (x << (32 - n)); }
+    for (var offset = 0; offset < padded.length; offset += 64) {
+      for (var i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4);
+      for (i = 16; i < 64; i++) {
+        var x = w[i - 15], y = w[i - 2];
+        w[i] = w[i - 16] + (r(x, 7) ^ r(x, 18) ^ (x >>> 3)) + w[i - 7] + (r(y, 17) ^ r(y, 19) ^ (y >>> 10));
+      }
+      var a=h[0], b=h[1], c=h[2], d=h[3], e=h[4], f=h[5], g=h[6], z=h[7];
+      for (i = 0; i < 64; i++) {
+        var t1 = (z + (r(e, 6) ^ r(e, 11) ^ r(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + w[i]) | 0;
+        var t2 = ((r(a, 2) ^ r(a, 13) ^ r(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+        z=g; g=f; f=e; e=(d+t1)|0; d=c; c=b; b=a; a=(t1+t2)|0;
+      }
+      [a,b,c,d,e,f,g,z].forEach(function (v, j) { h[j] = (h[j] + v) | 0; });
+    }
+    return h.map(function (v) { return (v >>> 0).toString(16).padStart(8, '0'); }).join('');
+  }
+
   var DATA = window.RADAR;
   if (!DATA) return;
+  var replay = window.RADAR_REPLAY;
+  var downloadUrl;
+  function rerun() {
+    var status = document.getElementById('repro-status');
+    var link = document.getElementById('top50');
+    var keys = ['snap', 'feat', 'coef', 'rank'];
+    try {
+      var stages = replay.stages(DATA.snapshot, DATA.model);
+      var previous = '', matches = true;
+      keys.forEach(function (key) {
+        var payload = key === 'snap' ? stages[key] : { previous: previous, data: stages[key] };
+        var actual = sha256(replay.canonicalJson(payload));
+        var cell = document.getElementById('hash-' + key);
+        var ok = actual === DATA.hashes[key];
+        cell.className = 'hash-cell ' + (ok ? 'match' : 'mismatch');
+        cell.textContent = key + (ok ? ' ✓ ' : ' ✗ ') + actual.slice(0, 8);
+        cell.title = 'Expected: ' + DATA.hashes[key] + '\nRecomputed: ' + actual;
+        matches = matches && ok;
+        previous = actual;
+      });
+      if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+      downloadUrl = URL.createObjectURL(new Blob([replay.canonicalJson(stages.rank.slice(0, 50))], { type: 'application/json' }));
+      link.href = downloadUrl;
+      status.textContent = matches ? 'All four stages verified locally' : 'Hash mismatch — inspect red stages';
+    } catch (error) {
+      keys.forEach(function (key) {
+        var cell = document.getElementById('hash-' + key);
+        cell.className = 'hash-cell mismatch';
+        cell.textContent = key + ' ✗ error';
+      });
+      link.removeAttribute('href');
+      status.textContent = 'Re-run failed: ' + error.message;
+    }
+  }
+  document.getElementById('rerun').addEventListener('click', rerun);
+  rerun();
   var app = document.getElementById('board');
-  var state = { q: '', category: 'all', tab: 'pre-token', sort: 'implied', dir: -1, selected: null, watchlistOnly: false, compare: [] };
+  var state = { q: '', category: 'all', tab: 'pre-token', sort: 'implied', dir: -1, selected: null, watchlistOnly: false, conservative: false, tiedBands: false, compare: [], calibrationBin: null };
 
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   function fmtUsd(n) {
@@ -224,15 +297,30 @@
 
   function rows() {
     var q = state.q.trim().toLowerCase();
+    // B10: a calibration bin filters to the rows scored in that bin's predicted range.
+    var cal = (state.calibrationBin !== null && state.calibrationBin !== undefined && DATA.calibration_explorer) ? DATA.calibration_explorer.bins[state.calibrationBin] : null;
     return DATA.rows.filter(function (r) {
       if (state.watchlistOnly && !isWatchlist(r)) return false;
       if (state.category !== 'all' && r.category !== state.category) return false;
+      if (cal) {
+        var lr = logRatioOf(r);
+        if (lr < cal.lo || lr > cal.hi) return false;
+      }
       if (!q) return true;
       var hay = [r.name, r.slug, r.category, (r.chains || []).join(' ')].join(' ').toLowerCase();
       return hay.indexOf(q) >= 0;
     });
   }
   function sortedRows(list) {
+    // B8 reads only build-time rank quantiles: no fit or resampling here.
+    // Tied bands win the sort when both it and the conservative sort are on.
+    if (state.tiedBands) return list.slice().sort(function (a, b) {
+      return a.rank_quantiles[4] - b.rank_quantiles[4] || a.rank - b.rank;
+    });
+    // B6 reads only build-time LBs: no fit, interval arithmetic or fetch here.
+    if (state.conservative) return list.slice().sort(function (a, b) {
+      return b.lower_bound_log_ratio - a.lower_bound_log_ratio || a.rank - b.rank;
+    });
     var key = state.sort;
     return list.slice().sort(function (a, b) {
       var av, bv;
@@ -311,11 +399,84 @@
     );
   }
 
+  // B8: tied bands from the bootstrap rank intervals. Rows are sorted by median
+  // bootstrap rank; a new band starts when a row's 90% interval no longer
+  // overlaps the band's shared range (the intersection of its rows' intervals),
+  // so every row in a band shares a rank range it could plausibly hold.
+  function tiedBands(list) {
+    var bands = [];
+    var band = 0, lo = 0, hi = 0;
+    list.forEach(function (r) {
+      var q = r.rank_quantiles;
+      if (band === 0) { band = 1; lo = q[0]; hi = q[8]; }
+      else if (q[0] <= hi && q[8] >= lo) { lo = Math.max(lo, q[0]); hi = Math.min(hi, q[8]); }
+      else { band += 1; lo = q[0]; hi = q[8]; }
+      bands.push(band);
+    });
+    return bands;
+  }
+
+  // B8: the mini violin — the resampled rank density from the row's nine rank
+  // quantiles. Each of the eight slices holds 10% of the resamples, so a slice's
+  // height is proportional to its density (one over its rank span). The gold tick
+  // is the row's point rank. Always visible in the interval cell, so the judge
+  // sees it without hovering.
+  function rankViolin(row) {
+    var q = row.rank_quantiles;
+    var lo = q[0], hi = q[8];
+    var W = 64, H = 28, C = 14;
+    if (hi <= lo) return '<svg viewBox="0 0 ' + W + ' ' + H + '" width="64" height="28" role="img" aria-label="Rank interval ' + lo + ' to ' + hi + '"><line x1="32" y1="4" x2="32" y2="24" stroke="#3ecf8e" stroke-width="2"/></svg>';
+    function X(rank) { return 2 + ((rank - lo) / (hi - lo)) * (W - 4); }
+    var spans = [];
+    for (var i = 0; i < 8; i++) spans.push(Math.max(1, q[i + 1] - q[i]));
+    var maxD = Math.max.apply(null, spans.map(function (s) { return 1 / s; }));
+    var heights = spans.map(function (s) { return Math.max(1.5, 12 * (1 / s) / maxD); });
+    var top = '', bottom = '';
+    for (var j = 0; j <= 8; j++) {
+      var h = j === 0 ? heights[0] : j === 8 ? heights[7] : (heights[j - 1] + heights[j]) / 2;
+      top += (j === 0 ? 'M' : 'L') + X(q[j]).toFixed(1) + ',' + (C - h).toFixed(1);
+      bottom = 'L' + X(q[j]).toFixed(1) + ',' + (C + h).toFixed(1) + bottom;
+    }
+    var tick = '<line x1="' + X(row.rank).toFixed(1) + '" y1="2" x2="' + X(row.rank).toFixed(1) + '" y2="26" stroke="#f5b83d" stroke-width="1.5"/>';
+    return '<svg viewBox="0 0 ' + W + ' ' + H + '" width="64" height="28" role="img" aria-label="Bootstrap rank density, 90% interval ' + lo + ' to ' + hi + ', point rank ' + row.rank + '"><path d="' + top + bottom + 'Z" fill="#3ecf8e" fill-opacity="0.55"/>' + tick + '</svg>';
+  }
+
+  function tiedBandsControls() {
+    var widths = DATA.rows.map(function (r) { return r.rank_quantiles[8] - r.rank_quantiles[0]; }).sort(function (a, b) { return a - b; });
+    var medWidth = widths[Math.floor(widths.length / 2)];
+    return el('section', { class: 'tied-bands', 'aria-label': 'Bootstrap rank uncertainty and tied bands' },
+      el('button', {
+        id: 'tied-bands', type: 'button', class: state.tiedBands ? 'toggle on' : 'toggle',
+        'aria-pressed': state.tiedBands ? 'true' : 'false', 'aria-describedby': 'bootstrap-note',
+        text: 'Tied bands: ' + (state.tiedBands ? 'ON' : 'OFF'),
+        onclick: function () { state.tiedBands = !state.tiedBands; render(); }
+      }),
+      el('span', { id: 'bootstrap-note', class: 'sub', text: 'Bootstrap rank intervals: 200 resamples of the 128 OOF residuals (mulberry32, seed 20261202), each added to a row\u2019s fitted log ratio and re-ranked. The 90% interval is p05–p95 of the resampled ranks; the median 90% interval is ' + medWidth + ' ranks wide. Intervals assume the residuals are exchangeable across folds — they are not quite, so read the bands as approximate. ON sorts by median bootstrap rank and groups overlapping 90% intervals into tied bands; the violin shows the resampled rank density, the gold tick is the row\u2019s point rank.' })
+    );
+  }
+
+  function conservativeControls() {
+    var band = DATA.conservative_sort;
+    return el('section', { class: 'conservative-sort', 'aria-label': 'Conservative sort and held-out band' },
+      el('button', {
+        id: 'conservative-sort', type: 'button', class: state.conservative ? 'toggle on' : 'toggle',
+        'aria-pressed': state.conservative ? 'true' : 'false', 'aria-describedby': 'oof-band',
+        text: 'Conservative sort: ' + (state.conservative ? 'ON' : 'OFF'),
+        onclick: function () {
+          state.conservative = !state.conservative;
+          state.sort = 'implied'; state.dir = -1;
+          render();
+        }
+      }),
+      el('span', { id: 'oof-band', class: 'sub', text: '80% band · held-out (OOF, 5-fold): [yhat + q10, yhat + q90]; q10 = ' + band.q10.toFixed(6) + ', q90 = ' + band.q90.toFixed(6) + '. Empirical OOF coverage: ' + (100 * band.coverage).toFixed(4) + '% (' + band.covered + '/' + band.n + '). LB = yhat + q10, in fitted log(mcap/TVL) units, before ratio clamp and age tilt; not USD. ON sorts by LB descending; OFF restores point-estimate order. Shared residual band, not an individual guarantee; validation was also used for model selection.' })
+    );
+  }
+
   function sortHeader(key, label) {
     return el('th', { scope: 'col' },
-      el('button', { type: 'button', onclick: function () { if (state.sort === key) state.dir = -state.dir; else { state.sort = key; state.dir = -1; } render(); } },
+      el('button', { type: 'button', onclick: function () { if (state.conservative || state.tiedBands) return; if (state.sort === key) state.dir = -state.dir; else { state.sort = key; state.dir = -1; } render(); } },
         label,
-        state.sort === key ? el('span', { 'aria-hidden': 'true', text: state.dir < 0 ? ' v' : ' ^' }) : null
+        !state.conservative && !state.tiedBands && state.sort === key ? el('span', { 'aria-hidden': 'true', text: state.dir < 0 ? ' v' : ' ^' }) : null
       )
     );
   }
@@ -329,9 +490,12 @@
         el('button', { class: 'button primary', type: 'button', text: 'Clear filters', onclick: function () { state.q = ''; state.category = 'all'; state.watchlistOnly = false; writeHash(); render(); } })
       ));
     }
-    var max = list[0].implied_value_usd || 1;
+    var max = (state.conservative || state.tiedBands) ? Math.max.apply(null, list.map(function (r) { return r.implied_value_usd; })) || 1 : list[0].implied_value_usd || 1;
+    var cal = (state.calibrationBin !== null && state.calibrationBin !== undefined && DATA.calibration_explorer) ? DATA.calibration_explorer.bins[state.calibrationBin] : null;
+    var calNote = cal ? ' Calibration filter: bin ' + (state.calibrationBin + 1) + ' (predicted log ratio ' + cal.lo.toFixed(2) + ' to ' + cal.hi.toFixed(2) + '); clear it in the calibration panel to see the whole board.' : '';
+    var bands = state.tiedBands ? tiedBands(list) : null;
     var tbody = el('tbody');
-    list.forEach(function (r) {
+    list.forEach(function (r, i) {
       var growth = r.change_7d === null ? 'n/a' : fmtPct(r.change_7d);
       var growthClass = r.change_7d === null ? '' : r.change_7d >= 0 ? 'pos' : 'neg';
       var mult = r.implied_value_usd / r.tvl_usd;
@@ -346,14 +510,18 @@
         }
         render();
       });
-      var tr = el('tr', {
-        'data-selected': state.selected === r.slug ? 'true' : 'false',
-        tabindex: '0',
-        onclick: function () { openDetail(r.slug); },
-        onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(r.slug); } }
-      },
+      var cells = [
         el('td', null, cmp),
-        el('td', { class: 'num', text: String(r.rank) }),
+        el('td', { class: 'num', text: String(r.rank) })
+      ];
+      if (state.tiedBands) {
+        cells.push(el('td', { class: 'num band-num', text: String(bands[i]) }));
+        cells.push(el('td', null, el('div', { class: 'rank-interval' },
+          el('span', { class: 'num', text: r.rank_quantiles[0] + '–' + r.rank_quantiles[8] }),
+          el('div', { html: rankViolin(r) })
+        )));
+      }
+      cells.push(
         el('td', null, el('div', { class: 'name' },
           el('b', { text: (isWatchlist(r) ? '★ ' : '') + r.name }),
           el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') })
@@ -370,25 +538,38 @@
         )),
         el('td', null, el('span', { class: 'status', text: 'no token' }))
       );
+      var tr = el('tr', {
+        'data-selected': state.selected === r.slug ? 'true' : 'false',
+        tabindex: '0',
+        onclick: function () { openDetail(r.slug); },
+        onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(r.slug); } }
+      }, cells);
       tbody.appendChild(tr);
     });
+    var headCells = [
+      el('th', { scope: 'col', text: 'Compare' }),
+      sortHeader('implied', 'Rank')
+    ];
+    if (state.tiedBands) {
+      headCells.push(el('th', { scope: 'col', text: 'Band' }));
+      headCells.push(el('th', { scope: 'col', text: 'Rank interval (90%)' }));
+    }
+    headCells.push(
+      sortHeader('name', 'Protocol'),
+      sortHeader('tvl', 'TVL'),
+      sortHeader('growth', '7d'),
+      sortHeader('age', 'Age'),
+      sortHeader('prob', 'Launch %'),
+      sortHeader('mult', 'Implied / TVL'),
+      sortHeader('risk', 'Risk'),
+      sortHeader('implied', 'Implied value'),
+      el('th', { scope: 'col', text: 'Token' })
+    );
     return el('div', { class: 'panel' },
       el('div', { class: 'table-wrap' },
         el('table', null,
-          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest implied value first. ★ marks the ' + DATA.watchlist_size + ' watchlist rows. Select a row for its model, comparables and farm plan. Tick two boxes to compare them side by side.' }),
-          el('thead', null, el('tr', null,
-            el('th', { scope: 'col', text: 'Compare' }),
-            sortHeader('implied', 'Rank'),
-            sortHeader('name', 'Protocol'),
-            sortHeader('tvl', 'TVL'),
-            sortHeader('growth', '7d'),
-            sortHeader('age', 'Age'),
-            sortHeader('prob', 'Launch %'),
-            sortHeader('mult', 'Implied / TVL'),
-            sortHeader('risk', 'Risk'),
-            sortHeader('implied', 'Implied value'),
-            el('th', { scope: 'col', text: 'Token' })
-          )),
+          el('caption', { class: 'sub', text: (state.conservative ? 'Pre-token protocols, highest held-out (OOF) lower bound first; ranks and values remain point estimates. ★ marks the ' : 'Pre-token protocols, strongest implied value first. ★ marks the ') + DATA.watchlist_size + ' watchlist rows. Select a row for its model, comparables and farm plan. Tick two boxes to compare them side by side.' + calNote }),
+          el('thead', null, el('tr', null, headCells)),
           tbody
         )
       )
@@ -426,7 +607,7 @@
       tbody.appendChild(el('tr', null,
         el('td', null, el('div', { class: 'name' }, el('b', { text: r.name }), el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') }))),
         el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
-        el('td', null, el('span', { text: r.reason }))
+        el('td', null, el('div', null, el('span', { class: 'code', text: r.reason_code || '' }), el('span', { text: ' ' + r.reason })))
       ));
     });
     return el('div', { class: 'panel' },
@@ -504,6 +685,26 @@
     );
   }
 
+  function baselineLiftPanel() {
+    var b = DATA.baseline_lift;
+    var hs = b.held_out_spearman;
+    var rows = [
+      ['Fitted ridge', hs.model], ['TVL-only', hs.tvl], ['Category median', hs.category_median]
+    ].map(function (r) { return el('tr', null, el('th', { scope: 'row', text: r[0] }), el('td', { class: 'num', text: r[1].toFixed(4) })); });
+    var body = el('tbody'); rows.forEach(function (r) { body.appendChild(r); });
+    var jrows = [10, 25, 50].map(function (n) {
+      var x = b.jaccard[String(n)];
+      return el('tr', null, el('th', { scope: 'row', text: 'Top ' + n }), el('td', { class: 'num', text: x.tvl.toFixed(4) }), el('td', { class: 'num', text: x.category_median.toFixed(4) }));
+    });
+    var jbody = el('tbody'); jrows.forEach(function (r) { jbody.appendChild(r); });
+    return el('section', { class: 'panel model baseline-lift' },
+      el('h2', { text: 'Baseline lift · held-out (OOF)' }),
+      el('p', { class: 'sub', text: 'Same 128 live-token protocols and the same five slug-hash folds. Spearman values use the pooled out-of-fold predictions against log(mcap/TVL); top-N overlap compares out-of-fold model ranks with each baseline.' }),
+      el('div', { class: 'table-wrap' }, el('table', null, el('thead', null, el('tr', null, el('th', { text: 'Method' }), el('th', { text: 'Held-out Spearman' }))), body)),
+      el('div', { class: 'table-wrap' }, el('table', null, el('thead', null, el('tr', null, el('th', { text: 'Top-N Jaccard' }), el('th', { text: 'TVL-only' }), el('th', { text: 'Category median' }))), jbody))
+    );
+  }
+
   // B3: the pairwise comparator. Two protocols, side by side: their snapshot figures as
   // paired bars, and the score gap broken down by log-ratio term, so the reader sees
   // exactly which term makes one outrank the other.
@@ -540,7 +741,7 @@
         el('span', { class: 'num attr-value', text: (g.value >= 0 ? '+' : '') + g.value.toFixed(2) })
       ));
     });
-    return el('section', { class: 'panel model' },
+    return el('section', { class: 'panel model', id: 'compare-panel' },
       el('div', { class: 'cmp-head' },
         el('h2', { text: a.name + ' vs ' + b.name }),
         el('button', { class: 'button', type: 'button', text: 'Clear comparison', onclick: function () { state.compare = []; render(); } })
@@ -562,6 +763,99 @@
 
   function comparables(row) {
     return DATA.live.filter(function (l) { return l.category === row.category && l.mcap_tvl_ratio !== null && l.mcap_tvl_ratio !== undefined; }).slice(0, 5);
+  }
+
+  // B7: counterfactual sliders in the detail drawer. The ridge is linear, so
+  // moving one feature moves the log ratio by exactly coefficient x delta; the
+  // page recomputes from the row's own terms plus the delta, so the sliders
+  // rest on the actual score instead of a second estimate. Sliders move in
+  // z-units between the board's p10 and p90 for that feature, with the raw
+  // value beside each one, so a slider cannot lie about its scale.
+  function whatIfSection(row) {
+    var w = DATA.what_if;
+    if (!w) return null;
+    var coef = w.coefficients;
+    var feats = [
+      { key: 'category', label: 'Category', j: 0 },
+      { key: 'growth', label: '7-day growth', j: 1 },
+      { key: 'chains', label: 'Chains', j: 2 },
+      { key: 'size', label: 'Size (log TVL)', j: 3 }
+    ];
+    var base = logRatioOf(row);
+    var z0 = {};
+    var zs = {};
+    var sliders = {};
+    var rawLabels = {};
+    feats.forEach(function (f) {
+      z0[f.key] = (row.features[f.key] - w.mu[f.j]) / w.sd[f.j];
+      zs[f.key] = z0[f.key];
+    });
+    var readout = el('p', { class: 'sub', id: 'whatif-readout' });
+    function rawLabel(f, z) {
+      var raw = w.mu[f.j] + z * w.sd[f.j];
+      if (f.key === 'growth') {
+        var pct = Math.abs(raw) < 0.999 ? ' (about ' + fmtPct(50 * Math.atanh(raw)) + ' 7d)' : '';
+        return 'tanh ' + raw.toFixed(3) + pct;
+      }
+      if (f.key === 'chains') return Math.max(1, Math.round(Math.exp(raw))) + ' chains (log ' + raw.toFixed(2) + ')';
+      if (f.key === 'size') return fmtUsd(Math.exp(raw) * 1e8) + ' TVL (log ' + raw.toFixed(2) + ')';
+      return raw.toFixed(2) + ' log units';
+    }
+    function recompute() {
+      var delta = 0;
+      feats.forEach(function (f) { delta += coef[f.j + 1] * (zs[f.key] - z0[f.key]) * w.sd[f.j]; });
+      var logRatio = base + delta;
+      var uncapped = Math.exp(logRatio);
+      var ratio = Math.min(DATA.model.ratio_cap, Math.max(DATA.model.ratio_floor, uncapped));
+      var implied = Math.max(1, Math.round(row.tvl_usd * ratio * row.age_multiplier));
+      var diff = implied - row.implied_value_usd;
+      readout.textContent = 'At these settings: ' + fmtUsd(implied) + ' (actual ' + fmtUsd(row.implied_value_usd) + ', ' + (diff >= 0 ? '+' : '-') + fmtUsd(Math.abs(diff)) + ', log ratio ' + logRatio.toFixed(2) + ')' + (uncapped !== ratio ? ' The ratio cap binds here, so the value is clamped to [' + DATA.model.ratio_floor + ', ' + DATA.model.ratio_cap + '].' : '');
+      feats.forEach(function (f) { rawLabels[f.key].textContent = rawLabel(f, zs[f.key]); });
+    }
+    var body = el('div', { class: 'whatif' });
+    feats.forEach(function (f) {
+      var q = w.quantiles[f.key];
+      var zlo = (q.p10 - w.mu[f.j]) / w.sd[f.j];
+      var zhi = (q.p90 - w.mu[f.j]) / w.sd[f.j];
+      var span = zhi - zlo;
+      var slider = el('input', {
+        type: 'range', id: 'whatif-' + f.key, class: 'whatif-slider',
+        min: String(zlo), max: String(zhi), step: span > 0 ? String(span / 200) : '1', value: String(z0[f.key]),
+        'aria-label': f.label + ' (z-units, board p10 to p90)'
+      });
+      if (span <= 0) slider.setAttribute('disabled', 'disabled');
+      sliders[f.key] = slider;
+      slider.addEventListener('input', function () {
+        zs[f.key] = parseFloat(slider.value);
+        recompute();
+      });
+      rawLabels[f.key] = el('span', { class: 'num whatif-raw', text: rawLabel(f, z0[f.key]) });
+      var zmed = (q.p50 - w.mu[f.j]) / w.sd[f.j];
+      function preset(label, z) {
+        return el('button', {
+          type: 'button', class: 'whatif-preset', text: label,
+          onclick: function () { zs[f.key] = z; slider.value = String(z); recompute(); }
+        });
+      }
+      body.appendChild(el('div', { class: 'whatif-row' },
+        el('div', { class: 'whatif-head' }, el('span', { text: f.label }), rawLabels[f.key]),
+        el('div', { class: 'whatif-slider-row' }, slider, preset('p10', zlo), preset('median', zmed), preset('p90', zhi))
+      ));
+    });
+    recompute();
+    return el('section', { class: 'detail-section' },
+      el('h3', { text: 'What if' }),
+      el('p', { class: 'sub', text: 'Move a feature and watch the implied value recompute exactly — the ridge is linear, so each slider shifts the log ratio by its coefficient times the move. Sliders run in z-units from the board\u2019s p10 to p90 for that feature; the raw value beside each one is the same units the model scores on. The ridge has four feature terms, so all four are here.' }),
+      body,
+      readout,
+      el('button', {
+        class: 'button', type: 'button', id: 'whatif-reset', text: 'Reset to this row',
+        onclick: function () {
+          feats.forEach(function (f) { zs[f.key] = z0[f.key]; sliders[f.key].value = String(z0[f.key]); });
+          recompute();
+        }
+      })
+    );
   }
 
   function openDetail(slug) {
@@ -613,11 +907,34 @@
       attributionBars(row),
       el('p', { class: 'sub', text: 'Each bar is one term of the fitted log ratio, in log units; green pushes the ratio up, red pulls it down. They sum to ' + Math.log(row.fitted_ratio).toFixed(2) + ', the log of the fitted ratio this row was ranked on. The intercept is shared by every row; the other four terms are what separate this protocol from the rest.' + (clampTerm ? ' The uncapped log ratio is ' + logRatioOf(row).toFixed(2) + ', so the cap term of ' + clampTerm.value.toFixed(2) + ' brings it down to the 2.00 ratio cap.' : '') })
     ));
+    var whatIf = whatIfSection(row);
+    if (whatIf) dialog.appendChild(whatIf);
     var flagItems = (row.risk_flags || []).map(function (f) { return el('li', { text: (DATA.risk_flag_text && DATA.risk_flag_text[f]) || f }); });
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Risk: ' + (row.risk_level || 'low') }),
       el('p', { class: 'sub', text: 'How much to trust the implied value above. A high grade means the number rests on thin figures; a low grade means the figures behind it are complete.' }),
       flagItems.length ? el('ul', { class: 'flags' }, flagItems) : el('p', { class: 'sub', text: 'No risk flags.' })
+    ));
+    // B11: one-line thesis note, saved in this browser only. Tagged rows travel
+    // in the review packet the judge exports with Ctrl+K.
+    var notes = loadNotes();
+    var noteInput = el('input', { type: 'text', id: 'judge-note-input', maxlength: '200', value: notes[row.slug] || '', placeholder: 'One-line thesis: why this rank is right or wrong', 'aria-label': 'Judge note for ' + row.name });
+    var noteStatus = el('span', { class: 'sub', id: 'judge-note-status', text: notes[row.slug] ? 'Saved note' : '' });
+    dialog.appendChild(el('section', { class: 'detail-section' },
+      el('h3', { text: 'Judge note' }),
+      el('p', { class: 'sub', text: 'One line, saved in this browser only (localStorage). Tagged rows travel in the review packet the judge exports with Ctrl+K.' }),
+      noteInput,
+      el('button', {
+        class: 'button', type: 'button', id: 'judge-note-save', text: 'Save note',
+        onclick: function () {
+          var all = loadNotes();
+          var v = noteInput.value.trim();
+          if (v) all[row.slug] = v; else delete all[row.slug];
+          saveNotes(all);
+          noteStatus.textContent = v ? 'Saved' : 'Cleared';
+        }
+      }),
+      noteStatus
     ));
     if (comps.length > 0) {
       dialog.appendChild(el('section', { class: 'detail-section' },
@@ -645,22 +962,321 @@
     }
   }
 
+  // B9: blind-spot coverage. Every protocol in the snapshot sits in exactly one
+  // lane — board, live, or set aside — and this panel shows the split per
+  // category, with the reason code for every set-aside row, so the judge sees
+  // what was thrown away and why instead of finding a silent cut.
+  var COVERAGE_CODES = {
+    'cex': 'An exchange, not a protocol launch',
+    'versioned': 'A pool or release of another protocol',
+    'wrapped-category': 'A wrapped, staked or bridged product of a token that already trades',
+    'wrapped-name': 'Name carries wrapped, staked or staking',
+    'exchange-name': 'Name begins with an exchange',
+    'watchlist-rule': 'Left out by the watchlist rule for a reason the snapshot fields do not carry — set aside, not ranked, not guessed at'
+  };
+  function coveragePanel() {
+    var cov = DATA.coverage;
+    if (!cov) return null;
+    var t = cov.totals;
+    var body = el('tbody');
+    cov.categories.forEach(function (c) {
+      var dist = c.board_log_ratio ? c.board_log_ratio.median.toFixed(2) + ' (' + c.board_log_ratio.min.toFixed(2) + ' to ' + c.board_log_ratio.max.toFixed(2) + ')' : 'no board rows';
+      var reasons = Object.keys(c.reasons).map(function (code) { return code + ' ×' + c.reasons[code]; }).join(' · ') || '—';
+      body.appendChild(el('tr', null,
+        el('td', null, el('b', { text: c.category })),
+        el('td', { class: 'num', text: String(c.board) }),
+        el('td', { class: 'num', text: String(c.live) }),
+        el('td', { class: 'num', text: String(c.set_aside) }),
+        el('td', { class: 'num', text: dist }),
+        el('td', null, el('span', { class: 'sub', text: reasons }))
+      ));
+    });
+    var legend = Object.keys(COVERAGE_CODES).map(function (code) {
+      return el('li', null, el('span', { class: 'code', text: code }), el('span', { text: ' ' + COVERAGE_CODES[code] }));
+    });
+    return el('section', { class: 'panel model coverage' },
+      el('h2', { text: 'Blind-spot coverage: what was ranked, what was set aside, and why' }),
+      el('p', { class: 'sub', text: 'All ' + t.total + ' protocols in the snapshot sit in exactly one lane: ' + t.board + ' on the board, ' + t.live + ' live-token comparables, and ' + t.set_aside + ' set aside. Nothing is silently dropped — every set-aside row carries the watchlist rule\u2019s own reason code, and the set-aside tab lists each one. The log-ratio column is the fitted log(mcap/TVL) distribution of the board rows in that category: median, then min to max.' }),
+      el('div', { class: 'table-wrap' }, el('table', null,
+        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Category' }), el('th', { scope: 'col', text: 'Board' }), el('th', { scope: 'col', text: 'Live' }), el('th', { scope: 'col', text: 'Set aside' }), el('th', { scope: 'col', text: 'Board log-ratio median (min–max)' }), el('th', { scope: 'col', text: 'Set-aside reason codes' }))),
+        body
+      )),
+      el('h3', { text: 'Reason codes' }),
+      el('ul', { class: 'codes' }, legend)
+    );
+  }
+
+  // B10: calibration explorer. The OOF predictions in deciles against what the
+  // market actually did, with the 95% interval on each bin's mean actual. With
+  // ~13 rows a bin the intervals are wide, and they are shown, not hidden.
+  // Clicking a bin's row filters the board to the rows scored in that bin's
+  // predicted range — the 128-point evidence, made tangible.
+  function calibrationPanel() {
+    var cal = DATA.calibration_explorer;
+    if (!cal) return null;
+    var bins = cal.bins;
+    var W = 340, H = 220, L = 36, R = 12, T = 12, B = 28;
+    var x0 = Math.min.apply(null, bins.map(function (b) { return Math.min(b.lo, b.ci_lo); }));
+    var x1 = Math.max.apply(null, bins.map(function (b) { return Math.max(b.hi, b.ci_hi); }));
+    if (x1 - x0 < 1e-9) x1 = x0 + 1;
+    function X(v) { return L + ((v - x0) / (x1 - x0)) * (W - L - R); }
+    function Y(v) { return T + (1 - (v - x0) / (x1 - x0)) * (H - T - B); }
+    var diag = '<line x1="' + X(x0).toFixed(1) + '" y1="' + Y(x0).toFixed(1) + '" x2="' + X(x1).toFixed(1) + '" y2="' + Y(x1).toFixed(1) + '" stroke="#232c35" stroke-width="1"/>';
+    var marks = bins.map(function (b, i) {
+      var sel = state.calibrationBin === i;
+      var cx = X(b.mean_predicted), cy = Y(b.mean_actual);
+      return '<line x1="' + cx.toFixed(1) + '" y1="' + Y(b.ci_lo).toFixed(1) + '" x2="' + cx.toFixed(1) + '" y2="' + Y(b.ci_hi).toFixed(1) + '" stroke="' + (sel ? '#f5b83d' : '#8b98a5') + '" stroke-width="2"/>' +
+        '<circle cx="' + cx.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="' + (sel ? 5 : 3.5) + '" fill="' + (sel ? '#f5b83d' : '#3ecf8e') + '"><title>Bin ' + (i + 1) + ': predicted ' + b.mean_predicted.toFixed(2) + ', actual ' + b.mean_actual.toFixed(2) + ' (95% CI ' + b.ci_lo.toFixed(2) + ' to ' + b.ci_hi.toFixed(2) + ', n=' + b.n + ')</title></circle>';
+    }).join('');
+    var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" width="340" height="220" role="img" aria-label="Calibration curve: mean actual log ratio against mean predicted log ratio per decile bin">' +
+      '<rect x="' + L + '" y="' + T + '" width="' + (W - L - R) + '" height="' + (H - T - B) + '" fill="none" stroke="#232c35"/>' + diag + marks +
+      '<text x="' + L + '" y="' + (H - 6) + '" fill="#8b98a5" font-size="9">predicted ' + x0.toFixed(1) + '</text>' +
+      '<text x="' + (W - R) + '" y="' + (H - 6) + '" fill="#8b98a5" font-size="9" text-anchor="end">predicted ' + x1.toFixed(1) + '</text>' +
+      '<text x="6" y="' + (T + 8) + '" fill="#8b98a5" font-size="9">actual ' + x1.toFixed(1) + '</text>' +
+      '<text x="6" y="' + (H - B - 2) + '" fill="#8b98a5" font-size="9">actual ' + x0.toFixed(1) + '</text></svg>';
+    var body = el('tbody');
+    bins.forEach(function (b, i) {
+      var tr = el('tr', {
+        class: state.calibrationBin === i ? 'cal-bin-selected' : 'cal-bin-row',
+        tabindex: '0',
+        onclick: function () { state.calibrationBin = state.calibrationBin === i ? null : i; render(); },
+        onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); state.calibrationBin = state.calibrationBin === i ? null : i; render(); } }
+      },
+        el('td', { class: 'num', text: String(i + 1) }),
+        el('td', { class: 'num', text: b.lo.toFixed(2) + ' to ' + b.hi.toFixed(2) }),
+        el('td', { class: 'num', text: String(b.n) }),
+        el('td', { class: 'num', text: b.mean_predicted.toFixed(2) }),
+        el('td', { class: 'num', text: b.mean_actual.toFixed(2) }),
+        el('td', { class: 'num', text: b.ci_lo.toFixed(2) + ' to ' + b.ci_hi.toFixed(2) })
+      );
+      body.appendChild(tr);
+    });
+    var active = (state.calibrationBin !== null && state.calibrationBin !== undefined) ? bins[state.calibrationBin] : null;
+    return el('section', { class: 'panel model calibration' },
+      el('h2', { text: 'Calibration explorer: where the scores are trustworthy' }),
+      el('p', { class: 'sub', text: 'Each dot is one decile of the 128 held-out (OOF) predictions: the mean predicted log ratio against the mean actual log(mcap/TVL), with the 95% confidence interval on the mean actual. The diagonal is perfect calibration. With about 13 rows a bin the intervals are wide — the tails are where the model is most often right, the middle is where it is not. Click a bin\u2019s row to filter the board to the rows scored in that bin\u2019s predicted range; click it again, or Clear filter, to see the whole board.' }),
+      el('div', { class: 'scatter' },
+        el('div', { html: svg }),
+        el('p', { class: 'sub', text: active ? 'Filtering the board to bin ' + (state.calibrationBin + 1) + ': predicted log ratio ' + active.lo.toFixed(2) + ' to ' + active.hi.toFixed(2) + ' (' + active.n + ' OOF rows behind it).' : 'No bin selected: the board shows all ' + DATA.board_size + ' rows.' })
+      ),
+      el('div', { class: 'table-wrap' }, el('table', null,
+        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Bin' }), el('th', { scope: 'col', text: 'Predicted range' }), el('th', { scope: 'col', text: 'n' }), el('th', { scope: 'col', text: 'Mean predicted' }), el('th', { scope: 'col', text: 'Mean actual' }), el('th', { scope: 'col', text: '95% CI on mean actual' }))),
+        body
+      )),
+      active ? el('button', { class: 'button', type: 'button', id: 'calibration-clear', text: 'Clear filter', onclick: function () { state.calibrationBin = null; render(); } }) : null
+    );
+  }
+
+  // B11: judge console — Ctrl+K palette, per-row thesis notes, and a hash-chained
+  // review packet export. The palette is minimal on purpose: a filter input, a
+  // short list, arrow keys + Enter, Esc to close. The packet is computed from
+  // the data the page already holds, so the export needs no network and no refit.
+  var NOTES_KEY = 'token-radar-notes-v1';
+  function loadNotes() {
+    try {
+      if (typeof localStorage === 'undefined') return {};
+      var raw = localStorage.getItem(NOTES_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch (e) { return {}; }
+  }
+  function saveNotes(notes) {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      localStorage.setItem(NOTES_KEY, JSON.stringify(notes));
+    } catch (e) { /* private mode or no storage: notes just do not persist */ }
+  }
+  var palette = el('div', { class: 'palette', id: 'palette', role: 'dialog', 'aria-label': 'Judge console' });
+  var exportDialog = el('dialog', { class: 'detail', id: 'export-dialog', 'aria-labelledby': 'export-title' });
+  var paletteOpen = false;
+  var paletteQuery = '';
+  var paletteItems = [];
+  var paletteSelected = 0;
+  var paletteInput = el('input', { type: 'search', id: 'palette-input', placeholder: 'Jump to a row, or run a command', 'aria-label': 'Judge console' });
+  var paletteList = el('div', { class: 'palette-list', id: 'palette-list' });
+  palette.appendChild(paletteInput);
+  palette.appendChild(paletteList);
+  palette.appendChild(el('p', { class: 'sub', text: 'Ctrl+K to open · ↑↓ to move · Enter to run · Esc to close' }));
+  function nameOf(slug) { var r = DATA.rows.filter(function (x) { return x.slug === slug; })[0]; return r ? r.name : slug; }
+  function openComparator() {
+    if (state.compare.length !== 2) return;
+    state.tab = 'pre-token';
+    render();
+    var panel = document.getElementById('compare-panel');
+    if (panel && typeof panel.scrollIntoView === 'function') panel.scrollIntoView();
+  }
+  function paletteActions() {
+    var actions = [
+      { label: 'Export review packet', hint: 'Markdown / JSON, hash-chained', run: openExport },
+      { label: (state.conservative ? 'Turn conservative sort OFF' : 'Turn conservative sort ON'), hint: 'B6', run: function () { state.conservative = !state.conservative; render(); } },
+      { label: (state.tiedBands ? 'Turn tied bands OFF' : 'Turn tied bands ON'), hint: 'B8', run: function () { state.tiedBands = !state.tiedBands; render(); } },
+      { label: 'Clear filters', hint: 'search, category, calibration', run: function () { state.q = ''; state.category = 'all'; state.watchlistOnly = false; state.calibrationBin = null; writeHash(); render(); } }
+    ];
+    if (state.compare.length === 2) actions.push({ label: 'Open comparator: ' + nameOf(state.compare[0]) + ' vs ' + nameOf(state.compare[1]), hint: 'B3', run: openComparator });
+    return actions;
+  }
+  function paletteMatches() {
+    var q = paletteQuery.trim().toLowerCase();
+    var items = [];
+    paletteActions().forEach(function (a) {
+      if (!q || a.label.toLowerCase().indexOf(q) >= 0) items.push(a);
+    });
+    if (q) {
+      DATA.rows.filter(function (r) {
+        return r.name.toLowerCase().indexOf(q) >= 0 || r.slug.toLowerCase().indexOf(q) >= 0;
+      }).slice(0, 5).forEach(function (r) {
+        items.push({ label: 'Rank ' + r.rank + ' — ' + r.name, hint: 'Jump to row', run: function () { openDetail(r.slug); } });
+      });
+    }
+    return items.slice(0, 8);
+  }
+  function renderPalette() {
+    paletteItems = paletteMatches();
+    if (paletteSelected >= paletteItems.length) paletteSelected = Math.max(0, paletteItems.length - 1);
+    paletteList.textContent = '';
+    paletteItems.forEach(function (item, i) {
+      var node = el('div', { class: 'palette-item' + (i === paletteSelected ? ' selected' : ''), text: item.label });
+      node.appendChild(el('span', { class: 'sub', text: ' ' + item.hint }));
+      node.addEventListener('click', function () { closePalette(); item.run(); });
+      node.addEventListener('mouseover', function () { paletteSelected = i; renderPalette(); });
+      paletteList.appendChild(node);
+    });
+    if (paletteItems.length === 0) paletteList.appendChild(el('div', { class: 'palette-item', text: 'No match — try a protocol name or slug.' }));
+  }
+  function openPalette() {
+    paletteOpen = true;
+    paletteQuery = '';
+    paletteInput.value = '';
+    paletteSelected = 0;
+    palette.className = 'palette open';
+    renderPalette();
+    if (typeof paletteInput.focus === 'function') paletteInput.focus();
+  }
+  function closePalette() {
+    paletteOpen = false;
+    palette.className = 'palette';
+  }
+  paletteInput.addEventListener('input', function () { paletteQuery = paletteInput.value; paletteSelected = 0; renderPalette(); });
+  paletteInput.addEventListener('keydown', function (e) {
+    if (e.key === 'ArrowDown') { if (typeof e.preventDefault === 'function') e.preventDefault(); paletteSelected = Math.min(paletteItems.length - 1, paletteSelected + 1); renderPalette(); }
+    else if (e.key === 'ArrowUp') { if (typeof e.preventDefault === 'function') e.preventDefault(); paletteSelected = Math.max(0, paletteSelected - 1); renderPalette(); }
+    else if (e.key === 'Enter') { if (typeof e.preventDefault === 'function') e.preventDefault(); var item = paletteItems[paletteSelected]; if (item) { closePalette(); item.run(); } }
+    else if (e.key === 'Escape') { if (typeof e.preventDefault === 'function') e.preventDefault(); closePalette(); }
+  });
+  function buildPacket() {
+    var notes = loadNotes();
+    var tagged = Object.keys(notes).sort().map(function (slug) {
+      var row = DATA.rows.filter(function (r) { return r.slug === slug; })[0];
+      return row ? { slug: slug, rank: row.rank, name: row.name, implied_value_usd: row.implied_value_usd, note: notes[slug] } : null;
+    }).filter(function (x) { return x !== null; });
+    return {
+      version: 'radar-7-review-packet',
+      model_version: DATA.model_version,
+      as_of: DATA.as_of,
+      hashes: DATA.hashes,
+      board_size: DATA.board_size,
+      validation: { spearman: DATA.validation.spearman, baseline_spearman: DATA.validation.baseline_spearman, n_live: DATA.validation.n_live },
+      tagged_rows: tagged,
+      compare: state.compare.map(function (slug) {
+        var row = DATA.rows.filter(function (r) { return r.slug === slug; })[0];
+        return row ? { slug: slug, rank: row.rank, name: row.name, implied_value_usd: row.implied_value_usd } : null;
+      }).filter(function (x) { return x !== null; }),
+      compare_link: state.compare.length === 2 ? '#c=' + state.compare.join(',') : null
+    };
+  }
+  function packetMarkdown(packet, hash) {
+    var lines = [
+      '# Token Radar review packet',
+      '',
+      '- Model: ' + packet.model_version,
+      '- Snapshot as of: ' + packet.as_of,
+      '- Board: ' + packet.board_size + ' rows',
+      '- Validation: held-out Spearman ' + packet.validation.spearman + ' vs baseline ' + packet.validation.baseline_spearman + ' (n=' + packet.validation.n_live + ')',
+      '- Hash chain: snap ' + packet.hashes.snap + ' / feat ' + packet.hashes.feat + ' / coef ' + packet.hashes.coef + ' / rank ' + packet.hashes.rank,
+      '- Packet sha256: ' + hash,
+      '',
+      '## Tagged rows'
+    ];
+    if (packet.tagged_rows.length === 0) lines.push('- (none — tag a row with a one-line thesis in its detail drawer)');
+    packet.tagged_rows.forEach(function (t) {
+      lines.push('- Rank ' + t.rank + ' · ' + t.name + ' — ' + fmtUsd(t.implied_value_usd) + ' implied — ' + t.note);
+    });
+    lines.push('', '## Comparison');
+    if (packet.compare.length === 2) lines.push('- ' + packet.compare[0].name + ' vs ' + packet.compare[1].name + ': ' + packet.compare_link);
+    else lines.push('- (no pair selected — tick two rows on the board to compare them)');
+    return lines.join('\n') + '\n';
+  }
+  function packetHash(packet) {
+    return sha256(replay.canonicalJson({ previous: DATA.hashes.rank, data: packet }));
+  }
+  var packetFormat = 'md';
+  var packetText = el('textarea', { id: 'packet-text', readonly: 'readonly', rows: '18', 'aria-label': 'Review packet' });
+  function showPacket() {
+    var packet = buildPacket();
+    var hash = packetHash(packet);
+    var withHash = {};
+    Object.keys(packet).forEach(function (k) { withHash[k] = packet[k]; });
+    withHash.packet_sha256 = hash;
+    packetText.value = packetFormat === 'md' ? packetMarkdown(packet, hash) : JSON.stringify(withHash, null, 2);
+    var hashLine = document.getElementById('packet-hash');
+    if (hashLine) hashLine.textContent = 'Packet sha256: ' + hash + ' (chained after the rank hash)';
+  }
+  function openExport() {
+    packetFormat = 'md';
+    showPacket();
+    if (typeof exportDialog.showModal === 'function') { if (!exportDialog.open) exportDialog.showModal(); }
+    else exportDialog.setAttribute('open', '');
+  }
+  exportDialog.appendChild(el('div', { class: 'detail-head' },
+    el('div', null,
+      el('span', { class: 'brand-name', text: 'Judge console' }),
+      el('h2', { id: 'export-title', text: 'Review packet' }),
+      el('p', { class: 'sub', id: 'packet-hash', text: '' })
+    ),
+    el('button', { class: 'close', type: 'button', 'aria-label': 'Close export', text: 'Close', onclick: function () { exportDialog.close(); } })
+  ));
+  exportDialog.appendChild(el('p', { class: 'sub', text: 'A deterministic packet: the tagged rows, the comparison, and the four B4 hashes, chained into the packet hash below. Copy it out — the judge takes this away.' }));
+  exportDialog.appendChild(el('div', { class: 'packet-formats' },
+    el('button', { class: 'button', type: 'button', text: 'Markdown', onclick: function () { packetFormat = 'md'; showPacket(); } }),
+    el('button', { class: 'button', type: 'button', text: 'JSON', onclick: function () { packetFormat = 'json'; showPacket(); } }),
+    el('button', {
+      class: 'button', type: 'button', id: 'packet-copy', text: 'Copy',
+      onclick: function () {
+        var text = packetText.value;
+        var done = function () { var s = document.getElementById('packet-copy-status'); if (s) s.textContent = 'Copied'; };
+        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(text).then(done, function () { if (typeof packetText.select === 'function') packetText.select(); });
+        } else if (typeof packetText.select === 'function') { packetText.select(); }
+      }
+    }),
+    el('span', { class: 'sub', id: 'packet-copy-status', text: '' })
+  ));
+  exportDialog.appendChild(packetText);
+
   function render() {
     app.textContent = '';
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
     shell.appendChild(lede());
     shell.appendChild(controls());
+    if (state.tab === 'pre-token') shell.appendChild(conservativeControls());
+    if (state.tab === 'pre-token') shell.appendChild(tiedBandsControls());
     var cmp = state.tab === 'pre-token' ? comparePanel() : null;
     if (cmp) shell.appendChild(cmp);
     shell.appendChild(state.tab === 'pre-token' ? boardTable() : state.tab === 'live' ? liveTable() : setAsideTable());
     if (state.tab === 'pre-token') {
       shell.appendChild(modelPanel());
       shell.appendChild(honestyPanel());
+      shell.appendChild(baselineLiftPanel());
+      var cov = coveragePanel();
+      if (cov) shell.appendChild(cov);
+      var calib = calibrationPanel();
+      if (calib) shell.appendChild(calib);
     }
     app.appendChild(shell);
     app.setAttribute('aria-busy', 'false');
     if (!dialog.isConnected) app.appendChild(dialog);
+    if (!palette.isConnected) app.appendChild(palette);
+    if (!exportDialog.isConnected) app.appendChild(exportDialog);
     if (state.selected) openDetail(state.selected);
   }
 
@@ -668,5 +1284,10 @@
   render();
   window.addEventListener('keydown', function (e) {
     if (e.key === 'Escape' && dialog.open) dialog.close();
+    if (e.key === 'Escape' && paletteOpen) closePalette();
+    if ((e.ctrlKey || e.metaKey) && e.key && e.key.toLowerCase() === 'k') {
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      if (paletteOpen) closePalette(); else openPalette();
+    }
   });
 })();

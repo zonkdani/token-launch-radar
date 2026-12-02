@@ -8,6 +8,15 @@
 </head>
 <body>
 <a class="skip" href="#board">Skip to the board</a>
+<section id="reproducibility" class="repro-strip" aria-label="Reproducibility hash chain">
+  <span id="hash-snap" class="hash-cell">snap …</span>
+  <span id="hash-feat" class="hash-cell">feat …</span>
+  <span id="hash-coef" class="hash-cell">coef …</span>
+  <span id="hash-rank" class="hash-cell">rank …</span>
+  <button id="rerun" type="button" class="button">Re-run</button>
+  <a id="top50" download="top-50.json">top-50.json</a>
+  <span id="repro-status" role="status" aria-live="polite">Checking…</span>
+</section>
 <main id="board" tabindex="-1" aria-busy="true"></main>
 <script src="../data.js"></script>
 <script src="app.js"></script>
