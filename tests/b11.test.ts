@@ -85,7 +85,14 @@ test('B11 adds no build data: board and data.js are byte-identical to B8', () =>
   vm.runInContext(dataScript(radar), bakedContext);
   const baked = JSON.parse(JSON.stringify(bakedContext.window.RADAR));
   assert.equal(JSON.stringify({ rows: board }) + '\n', JSON.stringify({ rows: b8.board }) + '\n');
-  assert.equal(JSON.stringify(baked), JSON.stringify(b8.radar));
+  // B11 adds no build data, but B12–B16 (Radar-8, later layers) add the tour,
+  // the red-team map, the provenance card and the slot picker: strip those.
+  const oldData = structuredClone(baked);
+  delete oldData.red_team;
+  delete oldData.tour;
+  delete oldData.provenance;
+  delete oldData.slot_picker;
+  assert.equal(JSON.stringify(oldData), JSON.stringify(b8.radar));
   const oldPage = dashboard(b8AppSource, b8Model.dataScript(b8.radar));
   const page = dashboard(appSource, dataScript(radar));
   assert.equal(page.table().serialize(), oldPage.table().serialize());

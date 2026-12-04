@@ -194,6 +194,12 @@ test('B7 board.json is byte-identical to B6 and old data is preserved', () => {
   delete oldData.coverage;
   // B10 adds the calibration explorer: strip it too.
   delete oldData.calibration_explorer;
+  // B12–B16 (Radar-8, later layers) add the tour, the red-team map, the
+  // provenance card and the slot picker: strip those too.
+  delete oldData.red_team;
+  delete oldData.tour;
+  delete oldData.provenance;
+  delete oldData.slot_picker;
   oldData.set_aside.forEach((r: { reason_code?: unknown }) => delete r.reason_code);
   oldData.rows.forEach((r: { features?: unknown; rank_quantiles?: unknown }) => { delete r.features; delete r.rank_quantiles; });
   assert.equal(JSON.stringify(oldData), JSON.stringify(b6.radar));

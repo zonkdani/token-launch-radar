@@ -86,7 +86,7 @@
   document.getElementById('rerun').addEventListener('click', rerun);
   rerun();
   var app = document.getElementById('board');
-  var state = { q: '', category: 'all', tab: 'pre-token', sort: 'implied', dir: -1, selected: null, watchlistOnly: false, conservative: false, tiedBands: false, compare: [], calibrationBin: null };
+  var state = { q: '', category: 'all', tab: 'pre-token', sort: 'implied', dir: -1, selected: null, watchlistOnly: false, conservative: false, tiedBands: false, compare: [], calibrationBin: null, tourStep: -1, tourTimer: null, slotK: 5, slotLambda: 0 };
 
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   function fmtUsd(n) {
@@ -387,6 +387,7 @@
     );
     select.addEventListener('change', function () { state.category = select.value; writeHash(); render(); });
     var wl = el('button', { type: 'button', class: state.watchlistOnly ? 'toggle on' : 'toggle', 'aria-pressed': state.watchlistOnly ? 'true' : 'false', text: 'Watchlist only (' + DATA.watchlist_size + ')', onclick: function () { state.watchlistOnly = !state.watchlistOnly; writeHash(); render(); } });
+    var tour = el('button', { type: 'button', id: 'tour-start', class: 'toggle', text: 'Brief me — 60-second tour', onclick: function () { startTour(); } });
     var pre = el('button', { type: 'button', 'aria-pressed': state.tab === 'pre-token' ? 'true' : 'false', text: 'Pre-token', onclick: function () { state.tab = 'pre-token'; render(); } });
     var live = el('button', { type: 'button', 'aria-pressed': state.tab === 'live' ? 'true' : 'false', text: 'Live token', onclick: function () { state.tab = 'live'; render(); } });
     var setAside = el('button', { type: 'button', 'aria-pressed': state.tab === 'set-aside' ? 'true' : 'false', text: 'Set aside', onclick: function () { state.tab = 'set-aside'; render(); } });
@@ -394,6 +395,7 @@
       el('div', { class: 'field' }, el('label', { for: 'q', text: 'Search' }), search),
       el('div', { class: 'field' }, el('label', { for: 'category', text: 'Category' }), select),
       el('div', { class: 'field' }, el('span', { class: 'sub', text: 'Scope' }), wl),
+      el('div', { class: 'field' }, el('span', { class: 'sub', text: 'Auto-brief' }), tour),
       el('div', { class: 'field' }, el('span', { class: 'sub', text: 'Token status' }), el('div', { class: 'tabs' }, pre, live, setAside)),
       el('span', { class: 'count', text: state.tab === 'pre-token' ? rows().length + ' rows shown' : state.tab === 'live' ? DATA.live.length + ' live-token protocols' : (DATA.set_aside ? DATA.set_aside.length : 0) + ' set-aside protocols' })
     );
@@ -444,7 +446,7 @@
   function tiedBandsControls() {
     var widths = DATA.rows.map(function (r) { return r.rank_quantiles[8] - r.rank_quantiles[0]; }).sort(function (a, b) { return a - b; });
     var medWidth = widths[Math.floor(widths.length / 2)];
-    return el('section', { class: 'tied-bands', 'aria-label': 'Bootstrap rank uncertainty and tied bands' },
+    return el('section', { class: 'tied-bands', id: 'bands-panel', 'aria-label': 'Bootstrap rank uncertainty and tied bands' },
       el('button', {
         id: 'tied-bands', type: 'button', class: state.tiedBands ? 'toggle on' : 'toggle',
         'aria-pressed': state.tiedBands ? 'true' : 'false', 'aria-describedby': 'bootstrap-note',
@@ -565,7 +567,7 @@
       sortHeader('implied', 'Implied value'),
       el('th', { scope: 'col', text: 'Token' })
     );
-    return el('div', { class: 'panel' },
+    return el('div', { class: 'panel', id: 'board-table' },
       el('div', { class: 'table-wrap' },
         el('table', null,
           el('caption', { class: 'sub', text: (state.conservative ? 'Pre-token protocols, highest held-out (OOF) lower bound first; ranks and values remain point estimates. ★ marks the ' : 'Pre-token protocols, strongest implied value first. ★ marks the ') + DATA.watchlist_size + ' watchlist rows. Select a row for its model, comparables and farm plan. Tick two boxes to compare them side by side.' + calNote }),
@@ -626,7 +628,7 @@
     var v = DATA.validation || {};
     var f = v.fitted || {};
     var buckets = DATA.age_buckets.map(function (b) { return b.label + ': ' + Math.round(b.launch_probability * 100) + '% of ' + b.count; }).join(' · ');
-    return el('section', { class: 'panel model' },
+    return el('section', { class: 'panel model', id: 'model-panel' },
       el('h2', { text: 'How implied value is computed' }),
       el('p', { class: 'sub', text: 'Every row is scored by one fitted function of the snapshot figures. No protocol name is special-cased, and no row is hand-picked. Every coefficient below was fitted from the snapshot at run time, on the ' + (v.n_live || 0) + ' live-token protocols with a positive market cap — none of them was hand-picked.' }),
       el('div', { class: 'formula' },
@@ -1067,6 +1069,298 @@
     );
   }
 
+  // B13: red-team fragility map. Seven precomputed attacks on the top 10, led by
+  // the stability score — the worst Kendall tau across the attacks — so the panel
+  // opens with its own weakest point instead of hiding it. Every number here is
+  // baked into data.js by the generator; the page only renders it.
+  function redTeamPanel() {
+    var rt = DATA.red_team;
+    if (!rt) return null;
+    var body = el('tbody');
+    rt.attacks.forEach(function (a) {
+      var movers = a.movers.length === 0 ? '—' : a.movers.map(function (m) {
+        return m.name + ' #' + m.from_rank + ' → ' + (m.to_rank === null ? 'out' : '#' + m.to_rank);
+      }).join(' · ');
+      body.appendChild(el('tr', null,
+        el('td', null, el('b', { text: a.label })),
+        el('td', null, el('div', { class: 'tau' },
+          el('div', { class: 'tau-track' }, el('i', { class: a.tau < 0.5 ? 'attr-neg' : 'attr-pos', style: 'width:' + Math.max(2, Math.round(((a.tau + 1) / 2) * 100)) + '%' })),
+          el('span', { class: 'num', text: a.tau.toFixed(2) })
+        )),
+        el('td', null, el('span', { class: 'sub', text: movers }))
+      ));
+    });
+    return el('section', { class: 'panel model red-team', id: 'red-team-panel' },
+      el('h2', { text: 'Red-team fragility map: what breaks the top ' + rt.top_n }),
+      el('p', { class: 'sub', text: 'Stability: worst Kendall tau ' + rt.stability.min_tau.toFixed(2) + ' across ' + rt.attacks.length + ' attacks (mean ' + rt.stability.mean_tau.toFixed(2) + '). Tau measures order, not rank: 1.00 means the attacked top ' + rt.top_n + ' keeps the same relative order as the base, 0 means it is uncorrelated — the movers column shows which rows actually changed rank, so a tau of 1.00 with movers still means ranks shifted. The map opens with its own weakest point on purpose: at a held-out Spearman of 0.30 the ranking is fragile, and the honest move is to show where it breaks first. Every attack is precomputed from the frozen scores — leave-one-feature-out is exact for the ridge (score minus the term), drop-outlier removes the top-10 row whose single term is largest, flip-largest reverses each top-10 row\u2019s biggest term, and the tie-break attack reverses the slug order for equal implied values. No refit, no new data.' }),
+      el('div', { class: 'table-wrap' }, el('table', null,
+        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Attack' }), el('th', { scope: 'col', text: 'Kendall tau vs base' }), el('th', { scope: 'col', text: 'Biggest rank movers' }))),
+        body
+      ))
+    );
+  }
+
+  // B14: decision card — the top 5 in one printable screen. Each line is
+  // composed at runtime from fields the panels above already carry: the
+  // attribution (B1), the bootstrap band (B8), the coverage flag (B9) and the
+  // red-team trigger (B13). Nothing here is new analysis — it is the same
+  // frozen numbers, shortened. A wide band means the rank is uncertain; a
+  // thin category (fewer than 5 board rows) means the category effect rests
+  // on few rows; a trigger names the attack that would move the token first.
+  var DRIVER_LABEL = { category_term: 'category', growth_term: '7-day growth', chain_term: 'chains', size_term: 'size (log TVL)' };
+  function decisionCard() {
+    var top = DATA.rows.slice(0, 5);
+    if (top.length === 0) return null;
+    var covByCat = {};
+    (DATA.coverage && DATA.coverage.categories || []).forEach(function (c) { covByCat[c.category] = c.board; });
+    var rt = DATA.red_team;
+    function triggerFor(row) {
+      if (!rt) return 'no red-team data';
+      var best = null;
+      rt.attacks.forEach(function (a) {
+        a.movers.forEach(function (m) {
+          if (m.slug !== row.slug) return;
+          var delta = Math.abs(m.from_rank - (m.to_rank === null ? 11 : m.to_rank));
+          if (!best || delta > best.delta) best = { delta: delta, attack: a, mover: m };
+        });
+      });
+      if (!best) return 'no red-team attack moves it';
+      var to = best.mover.to_rank === null ? 'out of the top 10' : '#' + best.mover.to_rank;
+      return 're-rank trigger: ' + best.attack.label.charAt(0).toLowerCase() + best.attack.label.slice(1) + ' moves it #' + best.mover.from_rank + ' → ' + to;
+    }
+    function line(row) {
+      var t = row.log_ratio_terms || {};
+      var bestKey = 'category_term', bestAbs = -1;
+      ['category_term', 'growth_term', 'chain_term', 'size_term'].forEach(function (k) {
+        var v = Math.abs(t[k] || 0);
+        if (v > bestAbs) { bestAbs = v; bestKey = k; }
+      });
+      var v = t[bestKey] || 0;
+      var driver = (v >= 0 ? 'led by ' : 'held back most by ') + DRIVER_LABEL[bestKey] + ' ' + (v >= 0 ? '+' : '') + v.toFixed(2);
+      var q = row.rank_quantiles || [];
+      var band = '90% bootstrap band #' + q[0] + '–#' + q[8];
+      var n = covByCat[row.category];
+      var blind = (typeof n === 'number' && n < 5)
+        ? 'thin category: only ' + n + ' board row' + (n === 1 ? '' : 's') + ' in ' + row.category
+        : row.category + ' is well covered (' + n + ' board rows)';
+      return driver + '; ' + band + '; ' + blind + '; ' + triggerFor(row) + '.';
+    }
+    var items = top.map(function (r) {
+      return el('li', null,
+        el('b', { text: '#' + r.rank + ' ' + r.name + ' — implied ' + fmtUsd(r.implied_value_usd) + ' ' }),
+        el('span', { text: line(r) })
+      );
+    });
+    return el('section', { class: 'panel model decision-card', id: 'decision-card' },
+      el('h2', { text: 'Decision card: the top 5, in one screen' }),
+      el('p', { class: 'sub', text: 'One line per token, composed from the panels above — attribution (B1), the bootstrap band (B8), the coverage flag (B9) and the red-team trigger (B13). Nothing here is new analysis: it is the same frozen numbers, shortened. A wide band means the rank is uncertain; a thin category means the category effect rests on few rows; a trigger names the attack that would move the token first. Print it for the record — the card is the whole case for the top 5.' }),
+      el('ol', { class: 'decision-list' }, items),
+      el('button', { type: 'button', class: 'toggle', text: 'Print this card', onclick: function () { if (typeof window !== 'undefined' && typeof window.print === 'function') window.print(); } })
+    );
+  }
+
+  // B16: Spearman's rank correlation, mirroring the generator's average-rank
+  // Pearson — the same arithmetic the build used, so the page's recomputation
+  // must land on the stored value.
+  function spearman(a, b) {
+    function ranks(xs) {
+      var order = xs.map(function (v, i) { return { v: v, i: i }; }).sort(function (x, y) { return x.v - y.v; });
+      var r = new Array(xs.length);
+      var i = 0;
+      while (i < order.length) {
+        var j = i;
+        while (j + 1 < order.length && order[j + 1].v === order[i].v) j++;
+        var avg = (i + j) / 2 + 1;
+        for (var k = i; k <= j; k++) r[order[k].i] = avg;
+        i = j + 1;
+      }
+      return r;
+    }
+    var ra = ranks(a), rb = ranks(b), n = a.length;
+    var ma = ra.reduce(function (s, v) { return s + v; }, 0) / n;
+    var mb = rb.reduce(function (s, v) { return s + v; }, 0) / n;
+    var num = 0, da = 0, db = 0;
+    for (var i = 0; i < n; i++) {
+      num += (ra[i] - ma) * (rb[i] - mb);
+      da += (ra[i] - ma) * (ra[i] - ma);
+      db += (rb[i] - mb) * (rb[i] - mb);
+    }
+    if (da === 0 || db === 0) return 0;
+    return num / Math.sqrt(da * db);
+  }
+
+  // B16: provenance & metric card. The feature dictionary (definition,
+  // quantiles, sparkline, missingness), the held-out Spearman recomputed live
+  // in the page from the embedded out-of-fold pairs, and the B4 hash-chain
+  // anchor surfaced from the page's own verification at load.
+  function provenancePanel() {
+    var prov = DATA.provenance;
+    if (!prov) return null;
+    var c = prov.counts;
+    var body = el('tbody');
+    prov.features.forEach(function (f) {
+      var max = Math.max.apply(null, f.histogram.concat([1]));
+      var spark = el('div', { class: 'spark' });
+      f.histogram.forEach(function (n) {
+        spark.appendChild(el('i', { style: 'height:' + Math.max(n === 0 ? 0 : 2, Math.round((n / max) * 100)) + '%', title: String(n) + ' rows' }));
+      });
+      var missing = f.missing === 0
+        ? '0'
+        : f.missing + ' (' + (100 * f.missing / c.total).toFixed(1) + '%) — ' + f.missing_names.join(', ') + (f.missing > f.missing_names.length ? ' and ' + (f.missing - f.missing_names.length) + ' more' : '');
+      body.appendChild(el('tr', null,
+        el('td', null, el('b', { text: f.label })),
+        el('td', null, el('span', { class: 'sub', text: f.definition })),
+        el('td', null, el('span', { class: 'num', text: 'p10 ' + f.quantiles.p10.toFixed(2) + ' · p50 ' + f.quantiles.p50.toFixed(2) + ' · p90 ' + f.quantiles.p90.toFixed(2) })),
+        el('td', null, spark),
+        el('td', null, el('span', { class: 'sub', text: missing, title: f.missing_names.join(', ') || 'No missing values' }))
+      ));
+    });
+    var pairs = prov.oof_pairs || [];
+    var rho = pairs.length > 1 ? spearman(pairs.map(function (p) { return p[0]; }), pairs.map(function (p) { return p[1]; })) : NaN;
+    var rho4 = Math.round(rho * 1e4) / 1e4;
+    var stored = prov.stored_spearman;
+    var match = rho4 === stored;
+    var hashCell = document.getElementById('hash-rank');
+    var hashOk = hashCell && hashCell.className && /\bmatch\b/.test(hashCell.className);
+    var hashState = !hashCell ? 'hash chain not shown on this page'
+      : hashOk ? 'verified locally at load — recomputed from the snapshot, matches the anchor'
+      : 'MISMATCH — inspect the red stages above';
+    return el('section', { class: 'panel model provenance', id: 'provenance-panel' },
+      el('h2', { text: 'Provenance & metric card: where every number comes from' }),
+      el('p', { class: 'sub', text: 'Snapshot: ' + c.total + ' protocols (DefiLlama, as of ' + DATA.as_of + ') — ' + c.board + ' on the board, ' + c.live + ' live, ' + c.set_aside + ' set aside. ' + c.mcap_missing + ' of ' + c.total + ' record no market cap (mcap is not a model feature; the board is ranked on TVL and the fitted ratio, not mcap). Source: ' + DATA.source + '.' }),
+      el('div', { class: 'table-wrap' }, el('table', null,
+        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Feature' }), el('th', { scope: 'col', text: 'Definition' }), el('th', { scope: 'col', text: 'Board quantiles' }), el('th', { scope: 'col', text: 'Distribution (226 rows)' }), el('th', { scope: 'col', text: 'Missing' }))),
+        body
+      )),
+      el('h3', { text: 'Held-out Spearman, recomputed in this page' }),
+      el('p', { class: 'sub', text: '1. Take the ' + pairs.length + ' out-of-fold pairs (predicted log ratio, actual log ratio). 2. Rank each side (average ranks for ties). 3. Pearson-correlate the two rank vectors. Result: ' + rho4.toFixed(4) + ' — stored ' + stored.toFixed(4) + ' — ' + (match ? 'matches the stored value.' : 'DIFFERS from the stored value — do not trust the headline number.') + ' The pairs are the same ' + pairs.length + ' the build scored; nothing is refit here.' }),
+      el('p', { class: 'sub', text: 'Hash chain (B4): rank anchor ' + (DATA.hashes ? DATA.hashes.rank : 'n/a') + ' — ' + hashState + '.' })
+    );
+  }
+
+  // B15: slot picker — "pick k of N" by predicted log ratio minus lambda
+  // times the row's 90% bootstrap rank-interval width. The frontier is the
+  // current k's points across lambda; the picked cards are the current
+  // (k, lambda) grid point. Predicted is the fitted log ratio, recomputed
+  // at runtime from the row's own terms — the panel never trusts a number
+  // it cannot re-derive from the loaded rows.
+  function slotPickerPanel() {
+    var sp = DATA.slot_picker;
+    if (!sp) return null;
+    var bySlug = {};
+    DATA.rows.forEach(function (r) { bySlug[r.slug] = r; });
+    function predOf(row) {
+      var t = row.log_ratio_terms || {};
+      return (t.intercept || 0) + (t.category_term || 0) + (t.growth_term || 0) + (t.chain_term || 0) + (t.size_term || 0);
+    }
+    function widthOf(row) { var q = row.rank_quantiles || []; return (q[8] || 0) - (q[0] || 0); }
+    function pickFor(k, lambda) {
+      for (var i = 0; i < sp.picks.length; i++) {
+        var p = sp.picks[i];
+        if (p.k === k && p.lambda === lambda) return p;
+      }
+      return null;
+    }
+    var k = state.slotK, lambda = state.slotLambda;
+    var pick = pickFor(k, lambda);
+    var kSelect = el('select', { id: 'slot-k', 'aria-label': 'Number of slots' },
+      sp.ks.map(function (v) { return el('option', { value: String(v), text: String(v), selected: v === k ? 'selected' : null }); })
+    );
+    kSelect.addEventListener('change', function () { state.slotK = Number(kSelect.value); render(); });
+    var lSelect = el('select', { id: 'slot-lambda', 'aria-label': 'Risk penalty lambda' },
+      sp.lambdas.map(function (v) { return el('option', { value: String(v), text: String(v), selected: v === lambda ? 'selected' : null }); })
+    );
+    lSelect.addEventListener('change', function () { state.slotLambda = Number(lSelect.value); render(); });
+    var frontier = sp.picks.filter(function (p) { return p.k === k; });
+    var fbody = el('tbody');
+    frontier.forEach(function (p) {
+      fbody.appendChild(el('tr', p.lambda === lambda ? { class: 'frontier-now' } : null,
+        el('td', null, el('span', { class: 'num', text: String(p.lambda) })),
+        el('td', null, el('span', { class: 'num', text: p.total_predicted.toFixed(2) })),
+        el('td', null, el('span', { class: 'num', text: String(p.total_risk) })),
+        el('td', null, el('span', { class: 'sub', text: p.slugs.slice(0, 3).map(function (s) { return bySlug[s] ? bySlug[s].name : s; }).join(', ') + (p.slugs.length > 3 ? ' +' + (p.slugs.length - 3) + ' more' : '') }))
+      ));
+    });
+    var risks = frontier.map(function (p) { return p.total_risk; });
+    var preds = frontier.map(function (p) { return p.total_predicted; });
+    var minR = Math.min.apply(null, risks), maxR = Math.max.apply(null, risks);
+    var minP = Math.min.apply(null, preds), maxP = Math.max.apply(null, preds);
+    var W = 320, H = 180, PAD = 12;
+    function sx(r) { return maxR === minR ? W / 2 : PAD + ((r - minR) / (maxR - minR)) * (W - 2 * PAD); }
+    function sy(p) { return maxP === minP ? H / 2 : H - PAD - ((p - minP) / (maxP - minP)) * (H - 2 * PAD); }
+    var svg = el('svg', { width: String(W), height: String(H), viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': 'Frontier: total predicted vs total risk for k = ' + k });
+    frontier.forEach(function (p) {
+      svg.appendChild(el('circle', { cx: sx(p.total_risk).toFixed(1), cy: sy(p.total_predicted).toFixed(1), r: p.lambda === lambda ? '6' : '4', class: p.lambda === lambda ? 'frontier-now-dot' : 'frontier-dot' }));
+    });
+    var items = (pick ? pick.slugs : []).map(function (slug) {
+      var row = bySlug[slug];
+      if (!row) return el('li', { text: slug });
+      var pred = predOf(row), w = widthOf(row);
+      var adj = pred - lambda * w;
+      return el('li', null,
+        el('b', { text: '#' + row.rank + ' ' + row.name + ' ' }),
+        el('span', { text: 'predicted ' + pred.toFixed(2) + ' · 90% band width ' + w + ' ranks · adjusted ' + adj.toFixed(2) })
+      );
+    });
+    return el('section', { class: 'panel model slot-picker', id: 'slot-picker-panel' },
+      el('h2', { text: 'Slot picker: pick ' + k + ' of ' + DATA.rows.length + ' by predicted log ratio' }),
+      el('p', { class: 'sub', text: 'Heuristic. The picker ranks by predicted log ratio, not by implied value — a small protocol with a high ratio can outrank a giant with a middling ratio; that is the point of this view. Risk is the row\u2019s 90% bootstrap rank-interval width. The B8 bootstrap draws each row\u2019s residual independently, so there is no cross-row covariance to exploit — risk is additive, and the best k is the top k by predicted minus λ·width. The generator runs a local swap after the greedy pick; it finds no improvement on any grid point, which is the check that the ranking is the optimum. At a held-out Spearman of 0.30, treat the picks as a screen, not a portfolio.' }),
+      el('div', { class: 'field' }, el('label', { for: 'slot-k', text: 'Slots (k)' }), kSelect),
+      el('div', { class: 'field' }, el('label', { for: 'slot-lambda', text: 'Risk penalty (λ)' }), lSelect),
+      el('h3', { text: 'Frontier for k = ' + k + ': total predicted vs total risk across λ' }),
+      el('div', { class: 'table-wrap' }, el('table', null,
+        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'λ' }), el('th', { scope: 'col', text: 'Total predicted' }), el('th', { scope: 'col', text: 'Total risk (ranks)' }), el('th', { scope: 'col', text: 'Picked' }))),
+        fbody
+      )),
+      svg,
+      el('h3', { text: 'Picked for k = ' + k + ', λ = ' + lambda }),
+      el('ol', { class: 'decision-list' }, items)
+    );
+  }
+
+  // B12: "Brief me" auto-tour — six fixed-duration steps from DATA.tour, one
+  // click to start, a Stop button on every step, no audio. The stepper only
+  // advances on timers; render() re-creates the card from state, so a toggle
+  // click mid-tour keeps the tour running on its own timer.
+  function tourSteps() { return (DATA.tour && DATA.tour.steps) || []; }
+  function scheduleTour() {
+    if (typeof clearTimeout === 'function' && state.tourTimer !== null) clearTimeout(state.tourTimer);
+    var step = tourSteps()[state.tourStep];
+    if (!step) { state.tourTimer = null; return; }
+    state.tourTimer = setTimeout(function () { advanceTour(); }, step.seconds * 1000);
+  }
+  function startTour() {
+    if (tourSteps().length === 0) return;
+    state.tab = 'pre-token';
+    state.tourStep = 0;
+    scheduleTour();
+    render();
+  }
+  function advanceTour() {
+    if (state.tourStep < 0) return;
+    state.tourStep += 1;
+    if (state.tourStep >= tourSteps().length) { stopTour(); return; }
+    scheduleTour();
+    render();
+  }
+  function stopTour() {
+    if (typeof clearTimeout === 'function' && state.tourTimer !== null) clearTimeout(state.tourTimer);
+    state.tourTimer = null;
+    state.tourStep = -1;
+    render();
+  }
+  function tourCard() {
+    var steps = tourSteps();
+    var step = steps[state.tourStep];
+    if (!step) return null;
+    return el('div', { class: 'tour-card', id: 'tour-card', role: 'status' },
+      el('b', { text: 'Brief me · step ' + (state.tourStep + 1) + ' of ' + steps.length + ' · ' + step.seconds + 's' }),
+      el('h2', { text: step.title }),
+      el('p', { class: 'sub', text: step.body }),
+      el('button', { type: 'button', id: 'tour-stop', class: 'toggle', text: 'Stop the tour', onclick: function () { stopTour(); } })
+    );
+  }
+
   // B11: judge console — Ctrl+K palette, per-row thesis notes, and a hash-chained
   // review packet export. The palette is minimal on purpose: a filter input, a
   // short list, arrow keys + Enter, Esc to close. The packet is computed from
@@ -1271,8 +1565,31 @@
       if (cov) shell.appendChild(cov);
       var calib = calibrationPanel();
       if (calib) shell.appendChild(calib);
+      var rt = redTeamPanel();
+      if (rt) shell.appendChild(rt);
+      var dc = decisionCard();
+      if (dc) shell.appendChild(dc);
+      var pv = provenancePanel();
+      if (pv) shell.appendChild(pv);
+      var sl = slotPickerPanel();
+      if (sl) shell.appendChild(sl);
+    }
+    if (state.tourStep >= 0) {
+      var card = tourCard();
+      if (card) shell.appendChild(card);
     }
     app.appendChild(shell);
+    // B12: spotlight the current tour step's panel — outline + scroll into view.
+    if (state.tourStep >= 0) {
+      var step = tourSteps()[state.tourStep];
+      if (step && step.panel_id) {
+        var target = document.getElementById(step.panel_id);
+        if (target) {
+          target.className = (target.className || '') + ' tour-spot';
+          if (typeof target.scrollIntoView === 'function') target.scrollIntoView();
+        }
+      }
+    }
     app.setAttribute('aria-busy', 'false');
     if (!dialog.isConnected) app.appendChild(dialog);
     if (!palette.isConnected) app.appendChild(palette);

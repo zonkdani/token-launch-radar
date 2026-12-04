@@ -186,6 +186,34 @@ tbody tr[data-selected="true"] { background: rgba(62, 207, 142, 0.08); }
 #packet-text { width: 100%; min-height: 320px; background: var(--surface-2); color: var(--ink); border: 1px solid var(--border); border-radius: var(--radius-control); padding: var(--step-3); font-family: var(--font-num); font-size: 12px; }
 #judge-note-input { width: 100%; min-height: 36px; padding: 0 var(--step-3); border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface-2); color: var(--ink); }
 
+/* B15 slot picker: the frontier's current point and its dots. */
+.frontier-now { background: var(--surface-2); }
+.frontier-dot { fill: var(--muted); }
+.frontier-now-dot { fill: var(--accent); }
+
+/* B16 provenance card: distribution sparklines, one bar per histogram bin. */
+.spark { display: flex; align-items: flex-end; gap: 2px; height: 24px; min-width: 90px; }
+.spark i { flex: 1; background: var(--accent); display: block; }
+
+/* B12 auto-tour: the step card and the spotlight outline. */
+.tour-card { position: fixed; right: var(--step-3); bottom: var(--step-3); max-width: 380px; padding: var(--step-3); border: 2px solid var(--accent); border-radius: 8px; background: var(--surface); box-shadow: 0 8px 24px var(--shadow); z-index: 10; }
+.tour-card h2 { margin: var(--step-1) 0; }
+.tour-spot { outline: 3px solid var(--accent); outline-offset: 4px; }
+
+/* B14 decision card: the top 5 in one printable screen. */
+.decision-list li { margin: var(--step-2) 0; line-height: 1.5; }
+@media print {
+  #board > *:not(#decision-card) { display: none !important; }
+  .decision-card { border: none; }
+  .decision-card button { display: none; }
+}
+
+/* B13 red-team fragility map: tau bar per attack. */
+.red-team table { min-width: 560px; }
+.tau { display: flex; align-items: center; gap: var(--step-2); }
+.tau-track { width: 120px; height: 8px; border-radius: 4px; background: var(--border); overflow: hidden; }
+.tau-track i { display: block; height: 100%; }
+
 /* B8 tied bands: the toggle strip, the band number, and the mini violin. */
 .tied-bands { display: flex; flex-wrap: wrap; align-items: center; gap: var(--step-3); margin-bottom: var(--step-4); }
 .tied-bands .sub { flex: 1 1 420px; }

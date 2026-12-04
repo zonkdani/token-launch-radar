@@ -130,6 +130,12 @@ test('B8 board.json is byte-identical to B10 and old data is preserved', () => {
   assert.equal(JSON.stringify({ rows: board }) + '\n', JSON.stringify({ rows: b10.board }) + '\n');
   const oldData = structuredClone(baked);
   oldData.rows.forEach((r: { rank_quantiles?: unknown }) => delete r.rank_quantiles);
+  // B12–B16 (Radar-8, later layers) add the tour, the red-team map, the
+  // provenance card and the slot picker: strip those too.
+  delete oldData.red_team;
+  delete oldData.tour;
+  delete oldData.provenance;
+  delete oldData.slot_picker;
   assert.equal(JSON.stringify(oldData), JSON.stringify(b10.radar));
   const oldPage = dashboard(b10AppSource, b10Model.dataScript(b10.radar));
   const page = dashboard(appSource, dataScript(radar));

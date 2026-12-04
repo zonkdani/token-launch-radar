@@ -296,6 +296,102 @@ export interface Coverage {
   totals: { board: number; live: number; set_aside: number; total: number };
 }
 
+/** B15: one grid point of the slot picker — the k rows picked at this
+ *  lambda, their summed predicted log ratio and summed rank-interval width,
+ *  and how many improving local swaps the greedy pick needed (0 on this
+ *  snapshot: the check that the greedy pick is already the optimum). */
+export interface SlotPick {
+  k: number;
+  lambda: number;
+  slugs: string[];
+  total_predicted: number;
+  total_risk: number;
+  swaps: number;
+}
+
+/** B15: the slot picker — "pick k of N" by predicted log ratio minus
+ *  lambda times the row's 90% bootstrap rank-interval width. The B8
+ *  bootstrap draws each row's residual independently, so there is no
+ *  cross-row covariance to exploit: risk is additive, the objective is
+ *  separable, and the best k is the top k by adjusted score. The generator
+ *  still runs a greedy pick plus a local swap at every grid point, and the
+ *  swap count (0 everywhere) is the recorded check. k runs 1–10, mirroring
+ *  our own 5-slot decision; lambda runs 0–0.02, where the picks actually
+ *  move. Labelled heuristic in the panel: at a held-out Spearman of 0.30
+ *  this is a screen, not a portfolio. */
+export interface SlotPicker {
+  lambdas: number[];
+  ks: number[];
+  picks: SlotPick[];
+}
+
+/** B16: one model feature in the provenance card — its definition, its
+ *  p10/p50/p90 over the 226 board rows, a 10-bin histogram of its board-row
+ *  values, and its missingness across the 758 snapshot protocols (a value
+ *  the model imputes, with the affected protocols named). */
+export interface ProvenanceFeature {
+  key: string;
+  label: string;
+  definition: string;
+  quantiles: { p10: number; p50: number; p90: number };
+  histogram: number[];
+  missing: number;
+  missing_names: string[];
+}
+
+/** B16: the provenance & metric card — row counts, the feature dictionary,
+ *  and the 128 out-of-fold (predicted, actual) pairs the page recomputes
+ *  the held-out Spearman from, beside the stored value it must match. The
+ *  hash-chain anchor itself lives in DATA.hashes (B4) and is surfaced by
+ *  the panel from the page's own verification, not duplicated here. */
+export interface Provenance {
+  counts: { total: number; board: number; live: number; set_aside: number; mcap_missing: number };
+  features: ProvenanceFeature[];
+  oof_pairs: [number, number][];
+  stored_spearman: number;
+}
+export interface TourStep {
+  id: string;
+  title: string;
+  body: string;
+  panel_id: string | null;
+  seconds: number;
+}
+
+/** B12: the "Brief me" auto-tour — six fixed-duration steps, 60 seconds total,
+ *  driven by this static array. Slide 1 is the changelog vs Radar-7; the rest
+ *  walk the top 10, the attribution, the bands, the red-team map and the
+ *  decision card. No audio, no clock in the page — the stepper only advances
+ *  on timers the reader can stop at any step. */
+export interface Tour {
+  total_seconds: number;
+  steps: TourStep[];
+}
+export interface RedTeamMover {
+  slug: string;
+  name: string;
+  from_rank: number;
+  to_rank: number | null;
+}
+
+/** B13: one precomputed attack on the top-10 ranking — its Kendall tau against the
+ *  base top 10 (1.00 means the attack changes nothing) and its biggest rank movers. */
+export interface RedTeamAttack {
+  name: string;
+  label: string;
+  tau: number;
+  movers: RedTeamMover[];
+}
+
+/** B13: the red-team fragility map — seven attacks on the top 10, led by the
+ *  stability score (the worst tau across the attacks). All attacks are
+ *  precomputed from the frozen scores; no refit, no new data. */
+export interface RedTeam {
+  top_n: number;
+  stability: { min_tau: number; mean_tau: number };
+  attacks: RedTeamAttack[];
+}
+
 /** The fitted model's held-out validation, computed from the snapshot at run time. */
 export interface BaselineLift {
   held_out_spearman: { model: number; tvl: number; category_median: number };
@@ -411,6 +507,10 @@ export interface RadarData {
   what_if: WhatIf;
   coverage: Coverage;
   calibration_explorer: CalibrationExplorer;
+  red_team: RedTeam;
+  tour: Tour;
+  provenance: Provenance;
+  slot_picker: SlotPicker;
 }
 
 /** Why the snapshot is not one this model can score. */
@@ -1262,6 +1362,368 @@ export function bootstrapRankQuantiles(
   return ranks.map((rs) => qs.map((q) => Math.round(empiricalQuantile(rs, q))));
 }
 
+/** B13: Kendall's tau between two orderings of the same slugs — (concordant −
+ *  discordant) / pairs, over the slugs present in both orders. Both orders are
+ *  strict (no ties: the board's slug tie-break makes every rank distinct), so
+ *  every pair is either concordant or discordant. Rounded to 4 decimals. */
+export function kendallTau(orderA: string[], orderB: string[]): number {
+  const setB = new Set(orderB);
+  const a = orderA.filter((s) => setB.has(s));
+  const setA = new Set(orderA);
+  const b = orderB.filter((s) => setA.has(s));
+  const posB = new Map(b.map((s, i) => [s, i]));
+  let concordant = 0;
+  let discordant = 0;
+  for (let i = 0; i < a.length; i++) {
+    for (let j = i + 1; j < a.length; j++) {
+      if (posB.get(a[i]!)! < posB.get(a[j]!)!) concordant++;
+      else discordant++;
+    }
+  }
+  const pairs = concordant + discordant;
+  return pairs === 0 ? 1 : round4((concordant - discordant) / pairs);
+}
+
+const FEATURE_TERMS = ['category_term', 'growth_term', 'chain_term', 'size_term'] as const;
+const FEATURE_LABELS: Record<string, string> = {
+  category_term: 'Category',
+  growth_term: '7-day growth',
+  chain_term: 'Chains',
+  size_term: 'Size (log TVL)',
+};
+
+/** B13: the fitted log ratio of one board row — the five terms sum to it, so the
+ *  attacks below recompute from the row's own arithmetic, never a second estimate. */
+export function boardLogRatio(row: BoardRow): number {
+  const t = row.model.log_ratio_terms;
+  return t.intercept + t.category_term + t.growth_term + t.chain_term + t.size_term;
+}
+
+/** B13: the implied value one board row gets at a given log ratio — the same
+ *  clamp and age tilt the board itself applies, so the base re-rank reproduces
+ *  the board exactly and every attack is a pure counterfactual. */
+export function impliedAt(row: BoardRow, logRatio: number): number {
+  const ratio = Math.min(MODEL.ratio_cap, Math.max(MODEL.ratio_floor, Math.exp(logRatio)));
+  return Math.max(1, Math.round(row.tvl_usd * ratio * row.model.age_multiplier));
+}
+
+/** B13: the top-n slugs of a scored list, in the board's own order (implied
+ *  value descending, slug ascending on ties). */
+function topSlugs(scored: { slug: string; implied: number }[], n: number): string[] {
+  return [...scored]
+    .sort((a, b) => b.implied - a.implied || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
+    .slice(0, n)
+    .map((r) => r.slug);
+}
+
+/** B13: the biggest rank movers between the base top 10 and an attacked top 10 —
+ *  the three rows whose rank moved most, a row that left the top 10 counting as
+ *  rank 11. Sorted by move size, then by base rank, slug as the final tie-break. */
+function topMovers(baseTop: string[], attackedTop: string[], bySlug: Map<string, BoardRow>): RedTeamMover[] {
+  const moved: { slug: string; from: number; to: number | null; delta: number }[] = [];
+  for (const slug of new Set([...baseTop, ...attackedTop])) {
+    const fromIdx = baseTop.indexOf(slug);
+    const toIdx = attackedTop.indexOf(slug);
+    const from = fromIdx >= 0 ? fromIdx + 1 : null;
+    const to = toIdx >= 0 ? toIdx + 1 : null;
+    if (from === null && to === null) continue;
+    const delta = Math.abs((from ?? 11) - (to ?? 11));
+    if (delta === 0) continue;
+    moved.push({ slug, from: from ?? 11, to, delta });
+  }
+  moved.sort((a, b) => b.delta - a.delta || a.from - b.from || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  return moved.slice(0, 3).map((m) => ({
+    slug: m.slug,
+    name: bySlug.get(m.slug)?.name ?? m.slug,
+    from_rank: m.from,
+    to_rank: m.to,
+  }));
+}
+
+/** B13: seven precomputed attacks on the top-10 ranking, all from the frozen
+ *  scores — leave-one-feature-out is exact for the ridge (score minus the
+ *  term), drop-outlier removes the top-10 row whose single term is largest,
+ *  flip-largest reverses each top-10 row's biggest term, and the tie-break
+ *  attack reverses the slug order for equal implied values. The stability
+ *  score leads: the worst tau across the attacks, so the map opens with its
+ *  own weakest point instead of hiding it. */
+export function redTeamData(board: BoardRow[], topN = 10): RedTeam {
+  const bySlug = new Map(board.map((r) => [r.slug, r]));
+  const baseScored = board.map((r) => ({ slug: r.slug, implied: r.implied_value_usd }));
+  const baseTop = topSlugs(baseScored, topN);
+  const attacks: RedTeamAttack[] = [];
+  const addAttack = (name: string, label: string, attackedTop: string[]) => {
+    attacks.push({ name, label, tau: kendallTau(baseTop, attackedTop), movers: topMovers(baseTop, attackedTop, bySlug) });
+  };
+  for (const key of FEATURE_TERMS) {
+    const scored = board.map((r) => ({ slug: r.slug, implied: impliedAt(r, boardLogRatio(r) - r.model.log_ratio_terms[key]) }));
+    addAttack(`lofo-${key.replace('_term', '')}`, `Drop the ${FEATURE_LABELS[key]!.toLowerCase()} term`, topSlugs(scored, topN));
+  }
+  const topRows = baseTop.map((slug) => bySlug.get(slug)!);
+  let outlier: BoardRow | null = null;
+  let outlierTerm = -1;
+  for (const r of topRows) {
+    for (const key of FEATURE_TERMS) {
+      const v = Math.abs(r.model.log_ratio_terms[key]);
+      if (v > outlierTerm) { outlierTerm = v; outlier = r; }
+    }
+  }
+  const kept = board.filter((r) => r.slug !== outlier!.slug);
+  addAttack('drop-outlier', `Drop ${outlier!.name}, the most term-driven top-10 row`, topSlugs(kept.map((r) => ({ slug: r.slug, implied: r.implied_value_usd })), topN));
+  const flipped = board.map((r) => {
+    if (!baseTop.includes(r.slug)) return { slug: r.slug, implied: r.implied_value_usd };
+    let biggest = FEATURE_TERMS[0]!;
+    for (const key of FEATURE_TERMS) {
+      if (Math.abs(r.model.log_ratio_terms[key]) > Math.abs(r.model.log_ratio_terms[biggest])) biggest = key;
+    }
+    return { slug: r.slug, implied: impliedAt(r, boardLogRatio(r) - 2 * r.model.log_ratio_terms[biggest]) };
+  });
+  addAttack('flip-largest', "Flip each top-10 row's largest term", topSlugs(flipped, topN));
+  const tieTop = [...baseScored]
+    .sort((a, b) => b.implied - a.implied || (a.slug < b.slug ? 1 : a.slug > b.slug ? -1 : 0))
+    .slice(0, topN)
+    .map((r) => r.slug);
+  addAttack('tiebreak-desc', 'Reverse the slug tie-break', tieTop);
+  const taus = attacks.map((a) => a.tau);
+  return {
+    top_n: topN,
+    stability: {
+      min_tau: round4(Math.min(...taus)),
+      mean_tau: round4(taus.reduce((s, v) => s + v, 0) / taus.length),
+    },
+    attacks,
+  };
+}
+
+/** B12: the auto-tour's six steps, 60 seconds total. The bodies are composed
+ *  here from the frozen numbers — the worst attack, the top-3 names, the
+ *  median bootstrap width — so the tour can never drift from the board it
+ *  briefs. The changelog (slide 1) lists what is new in this entry vs
+ *  Radar-7; it grows as later ideas land, and only lists what is actually
+ *  in the build. */
+export function tourData(rows: RadarRow[], redTeam: RedTeam): Tour {
+  const top3 = rows.slice(0, 3).map((r) => r.name);
+  const widths = rows
+    .map((r) => r.rank_quantiles[8]! - r.rank_quantiles[0]!)
+    .sort((a, b) => a - b);
+  const medWidth = widths[Math.floor(widths.length / 2)]!;
+  let worst = redTeam.attacks[0]!;
+  for (const a of redTeam.attacks) if (a.tau < worst.tau) worst = a;
+  const steps: TourStep[] = [
+    {
+      id: 'whats-new',
+      title: "What's new in this entry vs Radar-7",
+      body:
+        'New in this entry vs Radar-7 (Honest Lens): B13 red-team fragility map — seven attacks on the top 10, worst Kendall tau ' +
+        redTeam.stability.min_tau.toFixed(2) + ' (mean ' + redTeam.stability.mean_tau.toFixed(2) + '). ' +
+        'B14 decision card — the top 5 in one screen, each line fusing attribution, bootstrap band, coverage and the red-team trigger. ' +
+        'B16 provenance & metric card — the feature dictionary, the missingness map, and the held-out Spearman recomputed in the page from the 128 out-of-fold pairs. ' +
+        'B15 slot picker — pick k of 226 by predicted log ratio minus λ·rank-interval width, with the frontier across λ. ' +
+        'B12 this tour — a 60-second auto-brief, one click, fully skippable. The model is unchanged: the same hl180 ridge, the same board order.',
+      panel_id: null,
+      seconds: 8,
+    },
+    {
+      id: 'top-10',
+      title: 'The top 10',
+      body:
+        rows.length + ' pre-token protocols, ranked by implied value — fitted ratio times TVL times the age tilt. ' +
+        '#1 is ' + top3[0] + ', followed by ' + top3[1] + ' and ' + top3[2] + '. The rest of the board is the same ranking, strongest first.',
+      panel_id: 'board-table',
+      seconds: 8,
+    },
+    {
+      id: 'attribution',
+      title: 'Why each token ranks where it does',
+      body:
+        'Every row\u2019s log ratio is five terms — intercept, category, 7-day growth, chains, size — that sum exactly to the fitted log ratio. ' +
+        'The bars on each board row show the terms; this panel shows the coefficients they come from. No protocol name is special-cased.',
+      panel_id: 'model-panel',
+      seconds: 10,
+    },
+    {
+      id: 'bands',
+      title: 'How uncertain the ranks are',
+      body:
+        '200 bootstrap resamples of the 128 OOF residuals give each row a 90% rank interval — the median interval is ' + medWidth +
+        ' ranks wide. Tied bands group rows whose intervals overlap, so a band shares one rank range its rows could plausibly hold. ' +
+        'The gold tick is the row\u2019s point rank; read the bands as approximate.',
+      panel_id: 'bands-panel',
+      seconds: 10,
+    },
+    {
+      id: 'red-team',
+      title: 'Where the ranking breaks',
+      body:
+        'Seven precomputed attacks on the top 10, led by the worst: ' + worst.label.charAt(0).toLowerCase() + worst.label.slice(1) +
+        ' (Kendall tau ' + worst.tau.toFixed(2) + '). The movers column shows which rows actually changed rank — a tau of 1.00 still ' +
+        'means ranks shifted if the movers say so. No refit, no new data.',
+      panel_id: 'red-team-panel',
+      seconds: 10,
+    },
+    {
+      id: 'decision',
+      title: 'The top 5, in one screen',
+      body:
+        'One line per token, composed from the panels above — attribution, bootstrap band, coverage flag and the red-team trigger. ' +
+        'A wide band means the rank is uncertain; a trigger names the attack that would move the token first. Print it for the record.',
+      panel_id: 'decision-card',
+      seconds: 14,
+    },
+  ];
+  return { total_seconds: steps.reduce((s, st) => s + st.seconds, 0), steps };
+}
+
+/** B16: the provenance card's data — row counts, the four-feature dictionary
+ *  with 10-bin histograms over the board rows, per-feature missingness across
+ *  the whole snapshot (only the 7-day growth can be missing: it is imputed
+ *  to 0, and the affected protocols are named), and the 128 out-of-fold
+ *  pairs at full precision so the page's recomputation can match the stored
+ *  Spearman exactly. The histogram bins are equal-width over the feature's
+ *  board-row range; a degenerate range puts every row in the first bin. */
+export function provenanceData(
+  snapshot: Snapshot,
+  board: BoardRow[],
+  live: LiveRow[],
+  setAside: SetAsideRow[],
+  featureRows: number[][],
+  whatIf: WhatIf,
+  oofPoints: { predicted: number; actual: number }[],
+  storedSpearman: number,
+  model: ModelConstants,
+): Provenance {
+  const counts = {
+    total: snapshot.protocols.length,
+    board: board.length,
+    live: live.length,
+    set_aside: setAside.length,
+    mcap_missing: 0,
+  };
+  for (const p of snapshot.protocols) {
+    if (p.mcap_usd === null || p.mcap_usd === undefined) counts.mcap_missing += 1;
+  }
+  const missingNames = (pred: (p: SnapshotProtocol) => boolean): string[] => {
+    const names: string[] = [];
+    for (const p of snapshot.protocols) if (pred(p)) names.push(p.name);
+    return names.slice(0, 8);
+  };
+  const missingCount = (pred: (p: SnapshotProtocol) => boolean): number =>
+    snapshot.protocols.filter(pred).length;
+  const defs: { key: string; label: string; definition: string; missing: number; missing_names: string[] }[] = [
+    {
+      key: 'category',
+      label: 'Category log-ratio',
+      definition: `Category median log(mcap/TVL) among live-token protocols, shrunk toward the global median (k = ${model.shrinkage_k}; categories with fewer than ${model.min_category_n} comparables use the global median).`,
+      missing: 0,
+      missing_names: [],
+    },
+    {
+      key: 'growth',
+      label: '7-day growth (tanh)',
+      definition: `tanh(change_7d / ${model.growth_scale}); 0 when the 7-day change is missing.`,
+      missing: missingCount((p) => !Number.isFinite(p.change_7d ?? NaN)),
+      missing_names: missingNames((p) => !Number.isFinite(p.change_7d ?? NaN)),
+    },
+    {
+      key: 'chains',
+      label: 'Chains (log)',
+      definition: 'log(number of chains, minimum 1).',
+      missing: 0,
+      missing_names: [],
+    },
+    {
+      key: 'size',
+      label: 'Size (log TVL)',
+      definition: 'log(TVL / $100M) — the protocol\u2019s size in units of $100M of total value locked.',
+      missing: missingCount((p) => !(p.tvl_usd > 0)),
+      missing_names: missingNames((p) => !(p.tvl_usd > 0)),
+    },
+  ];
+  const features: ProvenanceFeature[] = defs.map((d, j) => {
+    const values = featureRows.map((f) => f[j]!);
+    const lo = Math.min(...values);
+    const hi = Math.max(...values);
+    const histogram = new Array<number>(10).fill(0);
+    for (const v of values) {
+      const bin = hi === lo ? 0 : Math.min(9, Math.floor(((v - lo) / (hi - lo)) * 10));
+      histogram[bin]! += 1;
+    }
+    return {
+      key: d.key,
+      label: d.label,
+      definition: d.definition,
+      quantiles: whatIf.quantiles[d.key as keyof WhatIf['quantiles']],
+      histogram,
+      missing: d.missing,
+      missing_names: d.missing_names,
+    };
+  });
+  return {
+    counts,
+    features,
+    oof_pairs: oofPoints.map((p) => [p.predicted, p.actual] as [number, number]),
+    stored_spearman: storedSpearman,
+  };
+}
+
+export const SLOT_LAMBDAS = [0, 0.0025, 0.005, 0.01, 0.02];
+export const SLOT_KS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+
+/** B15: the slot picker's precomputed grid. Per row: predicted = the fitted
+ *  log ratio, risk = the 90% bootstrap rank-interval width (q95 − q05).
+ *  Greedy takes the k highest adjusted scores (predicted − lambda·risk,
+ *  slug ascending on ties); a local swap then tries every picked/unpicked
+ *  pair while it improves the objective. On this snapshot the swap never
+ *  fires — the objective is separable, so the greedy pick is the optimum,
+ *  and the recorded 0 is the check that says so. */
+export function slotPickerData(board: BoardRow[], rankQuantiles: number[][]): SlotPicker {
+  const items = board.map((r, i) => ({
+    slug: r.slug,
+    pred: boardLogRatio(r),
+    risk: rankQuantiles[i]![8]! - rankQuantiles[i]![0]!,
+  }));
+  const bySlug = new Map(items.map((x) => [x.slug, x]));
+  const adjusted = (x: { pred: number; risk: number }, lambda: number) => x.pred - lambda * x.risk;
+  const objective = (slugs: string[], lambda: number) =>
+    slugs.reduce((s, slug) => s + adjusted(bySlug.get(slug)!, lambda), 0);
+  const picks: SlotPick[] = [];
+  for (const k of SLOT_KS) {
+    for (const lambda of SLOT_LAMBDAS) {
+      const ranked = [...items].sort((a, b) => adjusted(b, lambda) - adjusted(a, lambda) || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+      const picked = ranked.slice(0, k).map((x) => x.slug);
+      let swaps = 0;
+      let improved = true;
+      while (improved) {
+        improved = false;
+        const base = objective(picked, lambda);
+        for (let i = 0; i < picked.length && !improved; i++) {
+          for (const cand of items) {
+            if (picked.includes(cand.slug)) continue;
+            const trial = [...picked];
+            trial[i] = cand.slug;
+            if (objective(trial, lambda) > base + 1e-12) {
+              picked[i] = cand.slug;
+              swaps++;
+              improved = true;
+              break;
+            }
+          }
+        }
+      }
+      picked.sort((a, b) => adjusted(bySlug.get(b)!, lambda) - adjusted(bySlug.get(a)!, lambda) || (a < b ? -1 : a > b ? 1 : 0));
+      picks.push({
+        k,
+        lambda,
+        slugs: picked,
+        total_predicted: round4(picked.reduce((s, slug) => s + bySlug.get(slug)!.pred, 0)),
+        total_risk: picked.reduce((s, slug) => s + bySlug.get(slug)!.risk, 0),
+        swaps,
+      });
+    }
+  }
+  return { lambdas: SLOT_LAMBDAS, ks: SLOT_KS, picks };
+}
+
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 
 /** A step as one string: its action, then its cost and time, within the gate's 20..600 characters. */
@@ -1510,6 +1972,13 @@ export function buildRadar(
   };
   // B8: the bootstrap rank quantiles, one row per board row, in board order.
   const rankQuantiles = bootstrapRankQuantiles(board, residuals.map((r) => r.residual));
+  const rows = board.map((r, i) => radarRow(r, q10, featureRows[i]!, rankQuantiles[i]!));
+  // B13/B12: the red-team map and the tour that walks it — computed once, shared.
+  const redTeam = redTeamData(board);
+  // B16: the provenance card's data — feature dictionary, missingness, OOF pairs.
+  const provenance = provenanceData(snapshot, board, live, setAside, featureRows, what_if, fit.oofPoints!, fit.validation.spearman, model);
+  // B15: the slot picker's precomputed (k, lambda) grid.
+  const slotPicker = slotPickerData(board, rankQuantiles);
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -1529,7 +1998,7 @@ export function buildRadar(
     global_ratio: round4(calibration.globalRatio),
     age_buckets: calibration.ageLaunch,
     watchlist_slugs: snapshot.watchlist,
-    rows: board.map((r, i) => radarRow(r, q10, featureRows[i]!, rankQuantiles[i]!)),
+    rows,
     live,
     set_aside: setAside,
     validation: fit.validation,
@@ -1541,6 +2010,10 @@ export function buildRadar(
     what_if,
     coverage: coverageData(board, live, setAside),
     calibration_explorer: calibrationBins(fit.oofPoints!),
+    red_team: redTeam,
+    tour: tourData(rows, redTeam),
+    provenance,
+    slot_picker: slotPicker,
   };
   return { board, radar, calibration, fit };
 }
